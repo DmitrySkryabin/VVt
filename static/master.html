@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Пульт мастера</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="/static/master.css">
+</head>
+<body>
+    <div class="app">
+        <!-- Левая колонка «колода» — пока пустая заглушка -->
+        <aside class="deck">
+            <div class="deck-title">Колода</div>
+            <div class="deck-placeholder">тут всякое</div>
+        </aside>
+
+        <!-- Правая большая зона: превью экрана игроков, кнопки, статус -->
+        <main class="stage">
+            <section class="preview-area">
+                <div class="preview-frame">
+                    <iframe src="/players?preview=1" title="Превью экрана игроков"></iframe>
+                </div>
+            </section>
+
+            <section class="controls" aria-label="Режимы сцены">
+                <button class="mode-btn" type="button" data-mode="map">Карта<span class="key">1</span></button>
+                <button class="mode-btn" type="button" data-mode="dialogue">Диалог<span class="key">2</span></button>
+                <button class="mode-btn" type="button" data-mode="battle">Бой<span class="key">3</span></button>
+                <button class="mode-btn" type="button" data-mode="blank">Чёрный экран<span class="key">4</span></button>
+            </section>
+
+            <footer class="statusbar">
+                <span id="conn-dot" class="conn-dot"></span>
+                <span id="conn-text">Нет соединения</span>
+            </footer>
+        </main>
+    </div>
+
+    <script type="module" src="/static/master.js"></script>
+</body>
+</html>

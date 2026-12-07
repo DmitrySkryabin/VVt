@@ -1,0 +1,52 @@
+/* Экран игроков — стили */
+
+html,
+body {
+    height: 100%;
+    margin: 0;
+    background: #000;
+    overflow: hidden;
+}
+
+/* По умолчанию курсор скрыт. В режиме ?preview=1 players.js добавляет
+   класс preview, и курсор остаётся видимым (страница в iframe мастера). */
+body {
+    cursor: none;
+}
+
+body.preview {
+    cursor: auto;
+}
+
+.screen {
+    position: fixed;
+    inset: 0;
+    background: #000;
+}
+
+/* Слой одного режима: плавно появляется и исчезает */
+.mode-layer {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    transition: opacity 0.5s ease;
+    pointer-events: none;
+}
+
+.mode-layer.visible {
+    opacity: 1;
+}
+
+/* Крупный текст-заглушка режима */
+.mode-title {
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 11vmin;
+    font-weight: 400;
+    letter-spacing: 0.3em;
+    color: #e8dfc8;
+    text-shadow: 0 0 24px rgba(232, 223, 200, 0.12);
+    user-select: none;
+}

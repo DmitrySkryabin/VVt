@@ -1,0 +1,221 @@
+/* Пульт мастера — стили окна мастера */
+
+:root {
+    color-scheme: dark;
+
+    --bg: #14141a;
+    --panel: #1c1c24;
+    --panel-raised: #24242e;
+    --border: #30303c;
+    --text: #e9e7e2;
+    --text-dim: #8f8c99;
+    --accent: #c9a24b;
+    --accent-bg: rgba(201, 162, 75, 0.14);
+    --accent-text: #f0d9a0;
+    --ok: #46c46a;
+    --fail: #e25555;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+html,
+body {
+    height: 100%;
+    margin: 0;
+}
+
+body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 15px;
+    overflow: hidden;
+}
+
+/* ------------------------------------------------------------------ */
+/* Каркас                                                              */
+/* ------------------------------------------------------------------ */
+
+.app {
+    display: flex;
+    height: 100vh;
+    height: 100dvh;
+}
+
+/* Левая колонка «колода» */
+
+.deck {
+    flex: 0 0 150px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    overflow: hidden;
+}
+
+.deck-title {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: var(--text-dim);
+}
+
+.deck-placeholder {
+    padding: 14px 10px;
+    border: 1px dashed var(--border);
+    border-radius: 8px;
+    color: var(--text-dim);
+    font-size: 14px;
+    text-align: center;
+}
+
+/* Правая зона */
+
+.stage {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 12px 16px 10px;
+}
+
+/* ------------------------------------------------------------------ */
+/* Превью экрана игроков                                               */
+/* ------------------------------------------------------------------ */
+
+.preview-area {
+    flex: 1;
+    min-height: 0;
+    container-type: size;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+}
+
+.preview-frame {
+    /* Запасной вариант для браузеров без поддержки container queries */
+    width: 100%;
+    width: min(100cqw, calc(100cqh * 16 / 9));
+    aspect-ratio: 16 / 9;
+    background: #000;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+}
+
+.preview-frame iframe {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border: 0;
+    background: #000;
+}
+
+/* ------------------------------------------------------------------ */
+/* Кнопки режимов                                                      */
+/* ------------------------------------------------------------------ */
+
+.controls {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+}
+
+.mode-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 13px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--panel-raised);
+    color: var(--text);
+    font: inherit;
+    font-size: 16px;
+    font-weight: 600;
+    cursor: pointer;
+    user-select: none;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.mode-btn:hover {
+    background: #2c2c38;
+}
+
+.mode-btn:active {
+    transform: translateY(1px);
+}
+
+.mode-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+.mode-btn.active {
+    background: var(--accent-bg);
+    border-color: var(--accent);
+    color: var(--accent-text);
+}
+
+.mode-btn .key {
+    padding: 1px 6px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--text-dim);
+}
+
+.mode-btn.active .key {
+    border-color: rgba(201, 162, 75, 0.5);
+    color: var(--accent-text);
+}
+
+/* ------------------------------------------------------------------ */
+/* Статус соединения                                                   */
+/* ------------------------------------------------------------------ */
+
+.statusbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--text-dim);
+}
+
+.conn-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--fail);
+    transition: background 0.2s ease, box-shadow 0.2s ease;
+}
+
+.conn-dot.online {
+    background: var(--ok);
+    box-shadow: 0 0 8px rgba(70, 196, 106, 0.7);
+}
+
+/* ------------------------------------------------------------------ */
+/* Узкие экраны                                                        */
+/* ------------------------------------------------------------------ */
+
+@media (max-width: 900px) {
+    .deck {
+        flex-basis: 120px;
+    }
+
+    .mode-btn {
+        font-size: 14px;
+        padding: 11px 6px;
+    }
+}

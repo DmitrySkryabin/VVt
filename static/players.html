@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Экран игроков</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="/static/players.css">
+</head>
+<body>
+    <!-- Слои режимов: одновременно видим только один -->
+    <div class="screen">
+        <div class="mode-layer" id="layer-map"></div>
+        <div class="mode-layer" id="layer-dialogue"></div>
+        <div class="mode-layer" id="layer-battle"></div>
+    </div>
+
+    <script type="module" src="/static/players.js"></script>
+</body>
+</html>
