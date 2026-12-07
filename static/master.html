@@ -9,21 +9,253 @@
 </head>
 <body>
     <div class="app">
-        <!-- Левая колонка «колода» — пока пустая заглушка -->
+        <!-- Левая колонка «колода»: вкладки, кампании и сцены -->
         <aside class="deck">
             <div class="deck-title">Колода</div>
-            <div class="deck-placeholder">тут всякое</div>
+
+            <div class="deck-tabs" role="tablist">
+                <button class="deck-tab active" type="button" role="tab"
+                        aria-selected="true" data-tab="scenes">Сцены</button>
+                <button class="deck-tab" type="button" role="tab"
+                        aria-selected="false" data-tab="npc">NPC</button>
+                <button class="deck-tab" type="button" role="tab"
+                        aria-selected="false" data-tab="battles">Бои</button>
+                <button class="deck-tab" type="button" role="tab"
+                        aria-selected="false" data-tab="tracks">Треки</button>
+            </div>
+
+            <div class="deck-content">
+                <div class="tab-panel" data-panel="scenes">
+                    <div class="deck-section">
+                        <label class="deck-label" for="campaign-select">Кампания</label>
+                        <select id="campaign-select" class="deck-select"></select>
+                        <button id="new-campaign-btn" type="button" class="deck-btn">
+                            новая кампания
+                        </button>
+                    </div>
+
+                    <div class="deck-section deck-scenes">
+                        <div class="deck-label">Сцены</div>
+                        <div id="scene-list" class="scene-list"></div>
+                        <button id="new-scene-btn" type="button" class="deck-btn" disabled>
+                            новая сцена
+                        </button>
+                    </div>
+                </div>
+
+                <div class="tab-panel npc-panel" data-panel="npc" hidden>
+                    <div class="deck-section npc-list-section">
+                        <div class="deck-label">NPC</div>
+                        <div id="npc-list" class="npc-list"></div>
+                        <button id="new-npc-btn" type="button" class="deck-btn" disabled>
+                            новый NPC
+                        </button>
+                    </div>
+
+                    <form id="npc-form" class="npc-form" hidden>
+                        <div id="npc-form-title" class="deck-label">новый NPC</div>
+
+                        <label class="editor-field">
+                            <span>Имя</span>
+                            <input id="npc-name-input" class="editor-input"
+                                   type="text" autocomplete="off">
+                        </label>
+
+                        <label class="editor-field">
+                            <span>Картинка</span>
+                            <select id="npc-image-select" class="editor-input"></select>
+                        </label>
+
+                        <label class="editor-field">
+                            <span>Картинка «говорит»</span>
+                            <select id="npc-image-talk-select" class="editor-input"></select>
+                        </label>
+
+                        <label class="editor-field">
+                            <span>Цвет имени</span>
+                            <input id="npc-color-input" class="npc-color-input"
+                                   type="color" value="#e63946">
+                        </label>
+
+                        <div class="npc-form-actions">
+                            <button id="npc-save-btn" class="deck-btn" type="submit">
+                                сохранить
+                            </button>
+                            <button id="npc-cancel-btn" class="deck-btn" type="button">
+                                отмена
+                            </button>
+                        </div>
+
+                        <div id="npc-error" class="npc-error" hidden></div>
+                    </form>
+                </div>
+                <div class="tab-panel" data-panel="battles" hidden>
+                    <div class="tab-placeholder">скоро</div>
+                </div>
+                <div class="tab-panel" data-panel="tracks" hidden>
+                    <div class="tab-placeholder">скоро</div>
+                </div>
+            </div>
         </aside>
 
-        <!-- Правая большая зона: превью экрана игроков, кнопки, статус -->
+        <!-- Правая большая зона: предпросмотр/эфир и редактор карты -->
         <main class="stage">
-            <section class="preview-area">
-                <div class="preview-frame">
-                    <iframe src="/players?preview=1" title="Превью экрана игроков"></iframe>
-                </div>
+            <div class="stage-main">
+                <section class="monitors">
+                    <!-- Предпросмотр: в режиме карты — редактор мастера,
+                         в остальных режимах — cue-iframe -->
+                    <section class="monitor monitor-preview">
+                        <div class="monitor-label">
+                            <span class="monitor-label-title">Предпросмотр:</span>
+                            <span id="preview-scene-name" class="monitor-label-name">не выбрана</span>
+                        </div>
+                        <div class="monitor-screen">
+                            <iframe id="preview-frame" src="/players?preview=1&amp;cue=1"
+                                    title="Предпросмотр экрана игроков"></iframe>
+                            <div id="map-editor" class="map-editor" hidden>
+                                <canvas id="editor-canvas"></canvas>
+                            </div>
+                        </div>
+
+                        <!-- Управление диалогом в предпросмотре -->
+                        <div id="dialogue-controls" class="dialogue-controls" hidden>
+                            <label class="dialogue-caption-field"
+                                   for="dialogue-caption-input">
+                                <span>подпись (caption)</span>
+                                <input id="dialogue-caption-input" class="editor-input"
+                                       type="text" placeholder="Текст под именем"
+                                       autocomplete="off">
+                            </label>
+                            <button id="dialogue-talk-btn" type="button"
+                                    class="talk-btn">говорит</button>
+                        </div>
+                    </section>
+
+                    <!-- Эфир: обычный экран игроков, состояние с сервера -->
+                    <section class="monitor monitor-program">
+                        <div class="monitor-label">
+                            <span class="monitor-label-title">На столе:</span>
+                            <span id="program-scene-name" class="monitor-label-name">не выбрана</span>
+                        </div>
+                        <div class="monitor-screen on-air">
+                            <iframe id="program-frame" src="/players?preview=1"
+                                    title="Экран игроков (на столе)"></iframe>
+                        </div>
+                    </section>
+                </section>
+
+                <!-- Редактор карты -->
+                <aside class="editor-panel" aria-label="Редактор карты">
+                    <div class="editor-scroll">
+                        <section class="editor-section">
+                            <div class="editor-title">Карта</div>
+
+                            <label class="editor-field">
+                                <span>Файл карты</span>
+                                <select id="map-file-select" class="editor-input"></select>
+                            </label>
+
+                            <button id="refresh-files-btn" type="button" class="editor-btn">
+                                обновить список файлов
+                            </button>
+
+                            <div class="editor-field">
+                                <span>Размер клетки</span>
+                                <div class="stepper">
+                                    <button type="button" class="stepper-btn"
+                                            data-grid-field="size" data-step="-1">−</button>
+                                    <input id="grid-size" class="stepper-input"
+                                           type="number" step="1" min="1">
+                                    <button type="button" class="stepper-btn"
+                                            data-grid-field="size" data-step="1">+</button>
+                                </div>
+                            </div>
+
+                            <div class="editor-field">
+                                <span>Сдвиг X</span>
+                                <div class="stepper">
+                                    <button type="button" class="stepper-btn"
+                                            data-grid-field="offsetX" data-step="-1">−</button>
+                                    <input id="grid-offset-x" class="stepper-input"
+                                           type="number" step="1">
+                                    <button type="button" class="stepper-btn"
+                                            data-grid-field="offsetX" data-step="1">+</button>
+                                </div>
+                            </div>
+
+                            <div class="editor-field">
+                                <span>Сдвиг Y</span>
+                                <div class="stepper">
+                                    <button type="button" class="stepper-btn"
+                                            data-grid-field="offsetY" data-step="-1">−</button>
+                                    <input id="grid-offset-y" class="stepper-input"
+                                           type="number" step="1">
+                                    <button type="button" class="stepper-btn"
+                                            data-grid-field="offsetY" data-step="1">+</button>
+                                </div>
+                            </div>
+                        </section>
+
+                        <section class="editor-section">
+                            <div class="editor-title">Токены</div>
+
+                            <label class="editor-field">
+                                <span>Картинка</span>
+                                <select id="token-image-select" class="editor-input"></select>
+                            </label>
+
+                            <label class="editor-field">
+                                <span>Имя</span>
+                                <input id="token-name-input" class="editor-input"
+                                       type="text" placeholder="Имя токена">
+                            </label>
+
+                            <div class="editor-grid-2">
+                                <label class="editor-field">
+                                    <span>Размер, клеток</span>
+                                    <input id="token-size-input" class="editor-input"
+                                           type="number" min="0.25" step="0.25" value="1">
+                                </label>
+                                <label class="editor-field">
+                                    <span>Скорость, фт</span>
+                                    <input id="token-speed-input" class="editor-input"
+                                           type="number" min="0" step="5" value="30">
+                                </label>
+                            </div>
+
+                            <button id="add-token-btn" type="button" class="editor-btn">
+                                добавить токен
+                            </button>
+
+                            <div id="token-list" class="token-list"></div>
+                        </section>
+
+                        <section class="editor-section">
+                            <div class="editor-title">Камера игроков</div>
+                            <button id="fit-view-btn" type="button" class="editor-btn">
+                                вписать карту
+                            </button>
+                            <button id="camera-whole-map-btn" type="button" class="editor-btn">
+                                показать всю карту
+                            </button>
+                        </section>
+                    </div>
+
+                    <div id="save-indicator" class="save-indicator saved">сохранено</div>
+                </aside>
+            </div>
+
+            <section class="live-bar">
+                <button id="go-live-btn" type="button" class="go-live-btn">
+                    На стол<span class="key">Enter</span>
+                </button>
+                <label class="auto-live">
+                    <input id="auto-live-toggle" type="checkbox">
+                    <span>Сразу на стол</span>
+                </label>
             </section>
 
-            <section class="controls" aria-label="Режимы сцены">
+            <section class="controls" aria-label="Режимы предпросмотра">
                 <button class="mode-btn" type="button" data-mode="map">Карта<span class="key">1</span></button>
                 <button class="mode-btn" type="button" data-mode="dialogue">Диалог<span class="key">2</span></button>
                 <button class="mode-btn" type="button" data-mode="battle">Бой<span class="key">3</span></button>

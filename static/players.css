@@ -40,13 +40,209 @@ body.preview {
     opacity: 1;
 }
 
+/* Canvas карты внутри слоя режима */
+.map-canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+}
+
 /* Крупный текст-заглушка режима */
 .mode-title {
+    max-width: 90vw;
     font-family: Georgia, "Times New Roman", serif;
     font-size: 11vmin;
     font-weight: 400;
+    line-height: 1.15;
     letter-spacing: 0.3em;
     color: #e8dfc8;
+    text-align: center;
+    overflow-wrap: anywhere;
     text-shadow: 0 0 24px rgba(232, 223, 200, 0.12);
     user-select: none;
+}
+
+/* ------------------------------------------------------------------ */
+/* Диалог с NPC (стиль Helltaker)                                      */
+/* ------------------------------------------------------------------ */
+
+/* Размытая и затемнённая карта текущей сцены */
+.dialogue-bg {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    background: #000;
+    filter: blur(0);
+    transform: scale(1);
+    transition: filter 300ms ease, transform 300ms ease;
+}
+
+.dialogue-bg-canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+}
+
+.mode-layer.visible .dialogue-bg {
+    filter: blur(12px);
+    transform: scale(1.05);
+}
+
+.dialogue-dim {
+    position: absolute;
+    inset: 0;
+    background: #000;
+    opacity: 0;
+    transition: opacity 300ms ease;
+}
+
+.mode-layer.visible .dialogue-dim {
+    opacity: 0.4;
+}
+
+/* Кинематографические полосы сверху и снизу */
+.dialogue-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 12vh;
+    background: #000;
+}
+
+.dialogue-bar-top {
+    top: 0;
+}
+
+.dialogue-bar-bottom {
+    bottom: 0;
+}
+
+/* Персонаж по центру, нижний край на нижней полосе */
+.dialogue-character {
+    position: absolute;
+    left: 50%;
+    bottom: 12vh;
+    height: 84vh;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    z-index: 3;
+    opacity: 0;
+    transform: translate(-50%, 40vh);
+    transition: opacity 400ms ease, transform 400ms ease;
+    will-change: opacity, transform;
+}
+
+.mode-layer.visible .dialogue-character {
+    opacity: 1;
+    transform: translate(-50%, 0);
+}
+
+.dialogue-character.empty {
+    visibility: hidden;
+    opacity: 0;
+}
+
+/* Быстрое появление нового NPC при смене в уже идущем диалоге */
+.dialogue-character.npc-enter {
+    animation: dialogue-npc-enter 250ms ease;
+}
+
+@keyframes dialogue-npc-enter {
+    from {
+        opacity: 0;
+        transform: translate(-50%, 8vh);
+    }
+    to {
+        opacity: 1;
+        transform: translate(-50%, 0);
+    }
+}
+
+.dialogue-character-body {
+    height: 100%;
+    transform-origin: 50% 100%;
+    animation: dialogue-idle 2.5s ease-in-out infinite;
+}
+
+/* В покое — лёгкое покачивание, при речи — быстрее и сильнее */
+.dialogue-character.talking .dialogue-character-body {
+    animation: dialogue-talk 350ms ease-in-out infinite;
+}
+
+@keyframes dialogue-idle {
+    0%,
+    100% {
+        transform: translateY(0) scale(1);
+    }
+    50% {
+        transform: translateY(-5px) scale(1.004);
+    }
+}
+
+@keyframes dialogue-talk {
+    0%,
+    100% {
+        transform: translateY(0) scale(1);
+    }
+    50% {
+        transform: translateY(-14px) scale(1.012);
+    }
+}
+
+.dialogue-character-image {
+    display: block;
+    height: 100%;
+    width: auto;
+    filter: drop-shadow(0 12px 28px rgba(0, 0, 0, 0.45));
+}
+
+/* Нижний блок: табличка имени и caption */
+.dialogue-info {
+    position: absolute;
+    left: 50%;
+    bottom: 1.6vh;
+    transform: translateX(-50%);
+    width: min(92vw, 1500px);
+    text-align: center;
+    z-index: 4;
+    transition: opacity 200ms ease;
+}
+
+.dialogue-info.empty {
+    visibility: hidden;
+    opacity: 0;
+}
+
+.dialogue-name-plate {
+    display: inline-block;
+    max-width: 100%;
+    padding: 0.32em 1.1em;
+    border: 2px solid rgba(255, 255, 255, 0.28);
+    border-radius: 6px;
+    background: #e63946;
+    color: #fff;
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: clamp(18px, 3.8vmin, 56px);
+    font-weight: 700;
+    line-height: 1.2;
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    box-shadow: 0 0.3vmin 1.6vmin rgba(0, 0, 0, 0.6);
+}
+
+.dialogue-caption {
+    margin-top: 0.6vh;
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: clamp(14px, 2.8vmin, 40px);
+    line-height: 1.25;
+    color: #f5f0e6;
+    text-shadow: 0 2px 6px #000, 0 0 16px rgba(0, 0, 0, 0.85);
+    overflow-wrap: anywhere;
+}
+
+.dialogue-caption[hidden] {
+    display: none;
 }

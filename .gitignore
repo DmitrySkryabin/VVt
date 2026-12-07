@@ -1,0 +1,50 @@
+# Виртуальные окружения (venv)
+venv/
+.venv/
+env/
+.env/
+ENV/
+
+# Переменные окружения и секреты
+.env
+.env.*
+!.env.example
+
+# Кэш и скомпилированные файлы Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Сборка, дистрибутивы и логи
+build/
+dist/
+*.egg-info/
+*.log
+logs/
+
+# Локальные базы данных (если используете SQLite)
+*.db
+*.sqlite
+*.sqlite3
+
+# Тестирование и линтеры
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Настройки IDE и редакторов
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Системные файлы (Windows / macOS)
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Пользовательские каталоги проекта
+campaigns/
