@@ -89,11 +89,50 @@
                         <div id="npc-error" class="npc-error" hidden></div>
                     </form>
                 </div>
-                <div class="tab-panel" data-panel="battles" hidden>
-                    <div class="tab-placeholder">скоро</div>
+                <div class="tab-panel battle-panel" data-panel="battles" hidden>
+                    <div class="deck-section">
+                        <div class="deck-label">Бои</div>
+                        <div id="battle-list" class="battle-list"></div>
+                        <button id="new-battle-btn" type="button" class="deck-btn" disabled>
+                            новый бой
+                        </button>
+                        <button id="quick-battle-btn" type="button" class="deck-btn" disabled>
+                            быстрый бой
+                        </button>
+                    </div>
                 </div>
-                <div class="tab-panel" data-panel="tracks" hidden>
-                    <div class="tab-placeholder">скоро</div>
+                <div class="tab-panel music-panel" data-panel="tracks" hidden>
+                    <div class="deck-section">
+                        <div class="deck-label">Треки</div>
+                        <button id="music-refresh-btn" type="button" class="deck-btn">
+                            обновить
+                        </button>
+                        <div id="music-list" class="music-list"></div>
+                    </div>
+
+                    <div class="deck-section">
+                        <div class="deck-label">Плеер</div>
+                        <div id="music-now" class="music-now">ничего не играет</div>
+
+                        <div class="music-controls">
+                            <button id="music-pause-btn" type="button"
+                                    class="deck-btn" disabled>продолжить</button>
+                            <button id="music-stop-btn" type="button"
+                                    class="deck-btn" disabled>стоп</button>
+                        </div>
+
+                        <label class="music-volume-field">
+                            <span>громкость</span>
+                            <input id="music-volume" type="range"
+                                   min="0" max="1" step="0.01" value="0.8">
+                        </label>
+
+                        <label class="deck-label" for="music-sink-select">Звук</label>
+                        <select id="music-sink-select" class="deck-select">
+                            <option value="master">ноутбук</option>
+                            <option value="players">телевизор</option>
+                        </select>
+                    </div>
                 </div>
             </div>
         </aside>
@@ -114,6 +153,107 @@
                                     title="Предпросмотр экрана игроков"></iframe>
                             <div id="map-editor" class="map-editor" hidden>
                                 <canvas id="editor-canvas"></canvas>
+
+                                <div class="map-editor-tools">
+                                    <button class="map-tool-btn active" type="button"
+                                            data-map-tool="tokens">Токены</button>
+                                    <button class="map-tool-btn" type="button"
+                                            data-map-tool="walls">Стены</button>
+                                    <button class="map-tool-btn" type="button"
+                                            data-map-tool="erase">Ластик</button>
+                                </div>
+                            </div>
+
+                            <!-- Редактор боя в предпросмотре -->
+                            <div id="battle-editor" class="battle-editor" hidden>
+                                <div class="battle-editor-toolbar">
+                                    <div id="battle-editor-name" class="battle-editor-name">
+                                        нет боя
+                                    </div>
+                                    <div class="battle-editor-actions">
+                                        <label class="battle-music-field">
+                                            <span>музыка</span>
+                                            <select id="battle-music-select"
+                                                    class="battle-tool-select"></select>
+                                        </label>
+                                        <button id="battle-save-as-btn" type="button"
+                                                class="battle-tool-btn" hidden>
+                                            сохранить как...
+                                        </button>
+                                        <button id="battle-add-open-btn" type="button"
+                                                class="battle-tool-btn" disabled>
+                                            добавить
+                                        </button>
+                                        <button id="enemies-hp-toggle" type="button"
+                                                class="battle-tool-btn" disabled>
+                                            скрыть HP врагам
+                                        </button>
+                                        <button id="enemies-ac-toggle" type="button"
+                                                class="battle-tool-btn" disabled>
+                                            скрыть AC врагам
+                                        </button>
+                                        <span id="battle-save-indicator"
+                                              class="battle-save-indicator">нет боя</span>
+                                    </div>
+                                </div>
+
+                                <div class="battle-editor-columns">
+                                    <section class="battle-editor-column">
+                                        <div class="battle-editor-column-title">Герои</div>
+                                        <div id="battle-heroes-list" class="battle-editor-list"></div>
+                                    </section>
+                                    <section class="battle-editor-column">
+                                        <div class="battle-editor-column-title">Враги</div>
+                                        <div id="battle-enemies-list" class="battle-editor-list"></div>
+                                    </section>
+                                </div>
+
+                                <form id="battle-add-form" class="battle-add-form" hidden>
+                                    <div class="battle-add-title">добавить участника</div>
+
+                                    <div class="battle-add-grid">
+                                        <label class="editor-field">
+                                            <span>Картинка</span>
+                                            <select id="battle-add-image"
+                                                    class="editor-input"></select>
+                                        </label>
+                                        <label class="editor-field">
+                                            <span>Имя</span>
+                                            <input id="battle-add-name" class="editor-input"
+                                                   type="text" autocomplete="off">
+                                        </label>
+                                        <label class="editor-field">
+                                            <span>Сторона</span>
+                                            <select id="battle-add-side" class="editor-input">
+                                                <option value="heroes">Герои</option>
+                                                <option value="enemies">Враги</option>
+                                            </select>
+                                        </label>
+                                        <label class="editor-field">
+                                            <span>HP</span>
+                                            <input id="battle-add-hp" class="editor-input"
+                                                   type="number" min="0" step="1" value="10">
+                                        </label>
+                                        <label class="editor-field">
+                                            <span>AC</span>
+                                            <input id="battle-add-ac" class="editor-input"
+                                                   type="number" min="0" step="1" value="10">
+                                        </label>
+                                        <label id="battle-add-count-field" class="editor-field" hidden>
+                                            <span>Количество</span>
+                                            <input id="battle-add-count" class="editor-input"
+                                                   type="number" min="1" max="20" step="1" value="1">
+                                        </label>
+                                    </div>
+
+                                    <div class="battle-add-actions">
+                                        <button id="battle-add-submit" type="submit"
+                                                class="battle-tool-btn">добавить</button>
+                                        <button id="battle-add-cancel" type="button"
+                                                class="battle-tool-btn">отмена</button>
+                                        <div id="battle-add-error" class="battle-add-error" hidden></div>
+                                    </div>
+                                </form>
                             </div>
                         </div>
 
@@ -155,6 +295,11 @@
                                 <select id="map-file-select" class="editor-input"></select>
                             </label>
 
+                            <label class="editor-field">
+                                <span>Музыка</span>
+                                <select id="scene-music-select" class="editor-input"></select>
+                            </label>
+
                             <button id="refresh-files-btn" type="button" class="editor-btn">
                                 обновить список файлов
                             </button>
@@ -194,6 +339,19 @@
                                             data-grid-field="offsetY" data-step="1">+</button>
                                 </div>
                             </div>
+
+                            <label class="editor-field">
+                                <span>Диагонали</span>
+                                <select id="grid-diagonals" class="editor-input">
+                                    <option value="simple">simple</option>
+                                    <option value="alternate">alternate</option>
+                                </select>
+                            </label>
+
+                            <label class="editor-check">
+                                <input id="scene-show-walls" type="checkbox">
+                                <span>показывать стены игрокам</span>
+                            </label>
                         </section>
 
                         <section class="editor-section">
@@ -225,6 +383,11 @@
 
                             <button id="add-token-btn" type="button" class="editor-btn">
                                 добавить токен
+                            </button>
+
+                            <button id="token-range-btn" type="button"
+                                    class="editor-btn" disabled>
+                                показать игрокам радиус
                             </button>
 
                             <div id="token-list" class="token-list"></div>
@@ -268,6 +431,11 @@
             </footer>
         </main>
     </div>
+
+    <!-- Заметная кнопка, если браузер заблокировал автовоспроизведение -->
+    <button id="music-unlock-btn" class="music-unlock-btn" type="button" hidden>
+        включить звук
+    </button>
 
     <script type="module" src="/static/master.js"></script>
 </body>

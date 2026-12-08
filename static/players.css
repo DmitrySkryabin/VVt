@@ -246,3 +246,264 @@ body.preview {
 .dialogue-caption[hidden] {
     display: none;
 }
+
+/* ------------------------------------------------------------------ */
+/* Бой                                                                 */
+/* ------------------------------------------------------------------ */
+
+/* Фон и кинополосы — как в диалоге */
+.battle-bg {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    background: #000;
+    filter: blur(0);
+    transform: scale(1);
+    transition: filter 300ms ease, transform 300ms ease;
+}
+
+.battle-bg-canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+}
+
+.mode-layer.visible .battle-bg {
+    filter: blur(12px);
+    transform: scale(1.05);
+}
+
+.battle-dim {
+    position: absolute;
+    inset: 0;
+    background: #000;
+    opacity: 0;
+    transition: opacity 300ms ease;
+}
+
+.mode-layer.visible .battle-dim {
+    opacity: 0.4;
+}
+
+.battle-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 12vh;
+    background: #000;
+}
+
+.battle-bar-top {
+    top: 0;
+}
+
+.battle-bar-bottom {
+    bottom: 0;
+}
+
+/* Стороны боя */
+.battle-side {
+    position: absolute;
+    bottom: 12vh;
+    width: 50%;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    z-index: 3;
+    pointer-events: none;
+}
+
+.battle-side-heroes {
+    left: 0;
+}
+
+.battle-side-enemies {
+    right: 0;
+}
+
+.battle-unit {
+    position: relative;
+    flex: 0 0 auto;
+}
+
+.battle-sprite {
+    height: var(--battle-unit-height, 50vh);
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+}
+
+.battle-sprite-bob {
+    height: 100%;
+    transform-origin: 50% 100%;
+    animation: battle-idle 2.5s ease-in-out infinite;
+}
+
+.battle-unit.dead .battle-sprite-bob {
+    animation: none;
+}
+
+.battle-sprite-image {
+    display: block;
+    height: 100%;
+    width: auto;
+}
+
+/* По умолчанию враги отражаются в CSS-классе через JS */
+.battle-sprite-flipped {
+    transform: scaleX(-1);
+}
+
+.battle-unit.dead .battle-sprite-image {
+    filter: grayscale(1) brightness(0.45);
+}
+
+.battle-unit.damage-flash .battle-sprite-image {
+    animation: battle-damage 350ms ease;
+}
+
+@keyframes battle-idle {
+    0%,
+    100% {
+        transform: translateY(0) scale(1);
+    }
+    50% {
+        transform: translateY(-5px) scale(1.004);
+    }
+}
+
+@keyframes battle-damage {
+    0% {
+        filter: brightness(2.2) sepia(1) saturate(7) hue-rotate(-45deg);
+    }
+    100% {
+        filter: brightness(1);
+    }
+}
+
+/* Подписи, HP и AC под спрайтами */
+.battle-unit-info {
+    position: absolute;
+    top: 100%;
+    left: 50%;
+    transform: translateX(-50%);
+    width: max-content;
+    max-width: 24vw;
+    text-align: center;
+    z-index: 4;
+}
+
+.battle-unit-name {
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: clamp(10px, 2.1vmin, 30px);
+    font-weight: 700;
+    color: #f2efe6;
+    text-shadow: 0 2px 5px #000, 0 0 10px rgba(0, 0, 0, 0.8);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.battle-unit.dead .battle-unit-name {
+    color: #9a9a9a;
+}
+
+.battle-hp-row {
+    display: flex;
+    justify-content: center;
+    margin-top: 0.25vh;
+}
+
+.battle-hp-row[hidden],
+.battle-ac-row[hidden] {
+    display: none !important;
+}
+
+.battle-hp-bar {
+    position: relative;
+    width: clamp(60px, 14vmin, 240px);
+    height: clamp(8px, 1.8vmin, 26px);
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.7);
+    overflow: hidden;
+}
+
+.battle-hp-fill {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 0;
+    border-radius: 999px;
+    background: #4caf50;
+    transition: width 300ms ease, background-color 300ms ease;
+}
+
+.battle-hp-text {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: clamp(8px, 1.35vmin, 18px);
+    font-weight: 700;
+    color: #fff;
+    text-shadow: 0 1px 3px #000;
+    white-space: nowrap;
+}
+
+.battle-ac-row {
+    display: flex;
+    justify-content: center;
+    margin-top: 0.35vh;
+}
+
+.battle-ac-shield {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: clamp(22px, 3.4vmin, 48px);
+    height: clamp(24px, 3.8vmin, 54px);
+    clip-path: polygon(50% 0, 100% 18%, 100% 62%, 50% 100%, 0 62%, 0 18%);
+    background: linear-gradient(#6f7d92, #39424f);
+    color: #fff;
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: clamp(10px, 1.6vmin, 22px);
+    font-weight: 700;
+    text-shadow: 0 1px 3px #000;
+}
+
+/* ------------------------------------------------------------------ */
+/* Разблокировка музыки на экране игроков                              */
+/* ------------------------------------------------------------------ */
+
+.players-music-unlock {
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
+    z-index: 60;
+    width: 42px;
+    height: 42px;
+    padding: 0;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    border-radius: 50%;
+    background: rgba(0, 0, 0, 0.45);
+    color: #fff;
+    font-size: 20px;
+    line-height: 1;
+    opacity: 0.6;
+    cursor: pointer;
+    pointer-events: auto;
+    transition: opacity 150ms ease, background 150ms ease;
+}
+
+.players-music-unlock:hover {
+    opacity: 1;
+    background: rgba(0, 0, 0, 0.7);
+}
+
+.players-music-unlock[hidden] {
+    display: none !important;
+}

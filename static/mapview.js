@@ -2,12 +2,16 @@
 // Используется редактором мастера и экраном игроков.
 // Здесь же собрана вся математика координат: клетки, пиксели карты, экран.
 
+import { normalizeWalls, reachableCells } from "./movement.js";
+
 export const CAMERA_ASPECT = 16 / 9;
 
 const DEFAULT_GRID_SIZE = 70;
 const DEFAULT_CAMERA = { x: 0, y: 0, w: 1920, h: 1080 };
 const GRID_LINE_COLOR = "rgba(255, 255, 255, 0.18)";
 const GAME_CAMERA_COLOR = "#ffd34d";
+const WALL_COLOR = "#ff7a45";
+const RANGE_FILL = "rgba(72, 220, 120, 0.28)";
 
 // ---------------------------------------------------------------------------
 // Кэш картинок
@@ -102,6 +106,7 @@ export function getGrid(sceneData) {
         size: size !== null && size > 0 ? size : DEFAULT_GRID_SIZE,
         offsetX: offsetX !== null ? offsetX : 0,
         offsetY: offsetY !== null ? offsetY : 0,
+        diagonals: raw.diagonals === "alternate" ? "alternate" : "simple",
     };
 }
 
@@ -501,6 +506,180 @@ function drawToken(
     }
 }
 
+function drawWalls(ctx, walls, grid, viewport, width, height) {
+    const normalized = normalizeWalls(walls);
+    if (normalized.length === 0) return;
+
+    ctx.save();
+    ctx.lineCap = "butt";
+
+    for (const wall of normalized) {
+        const start = mapToScreen(
+            grid.offsetX + wall.x1 * grid.size,
+            grid.offsetY + wall.y1 * grid.size,
+            viewport,
+            width,
+            height
+        );
+        const end = mapToScreen(
+            grid.offsetX + wall.x2 * grid.size,
+            grid.offsetY + wall.y2 * grid.size,
+            viewport,
+            width,
+            height
+        );
+
+        ctx.beginPath();
+        ctx.moveTo(start.x, start.y);
+        ctx.lineTo(end.x, end.y);
+
+        // Тёмная подложка для контраста
+        ctx.strokeStyle = "rgba(0, 0, 0, 0.6)";
+        ctx.lineWidth = 5;
+        ctx.stroke();
+
+        ctx.strokeStyle = WALL_COLOR;
+        ctx.lineWidth = 3;
+        ctx.stroke();
+    }
+
+    ctx.restore();
+}
+
+function drawWallPreview(ctx, wall, grid, viewport, width, height) {
+    if (!wall) return;
+
+    const start = mapToScreen(
+        grid.offsetX + wall.x1 * grid.size,
+        grid.offsetY + wall.y1 * grid.size,
+        viewport,
+        width,
+        height
+    );
+    const end = mapToScreen(
+        grid.offsetX + wall.x2 * grid.size,
+        grid.offsetY + wall.y2 * grid.size,
+        viewport,
+        width,
+        height
+    );
+
+    ctx.save();
+    ctx.globalAlpha = 0.55;
+    ctx.strokeStyle = WALL_COLOR;
+    ctx.lineWidth = 3;
+    ctx.setLineDash([7, 5]);
+    ctx.beginPath();
+    ctx.moveTo(start.x, start.y);
+    ctx.lineTo(end.x, end.y);
+    ctx.stroke();
+    ctx.restore();
+}
+
+function drawReachableCells(
+    ctx,
+    token,
+    walls,
+    grid,
+    viewport,
+    width,
+    height
+) {
+    const speed = Number(token && token.speed);
+    if (!Number.isFinite(speed) || speed <= 0) return;
+
+    const tokenX = Number(token.x);
+    const tokenY = Number(token.y);
+    if (!Number.isFinite(tokenX) || !Number.isFinite(tokenY)) return;
+
+    const startCell = {
+        x: Math.floor(tokenX),
+        y: Math.floor(tokenY),
+    };
+
+    const cells = reachableCells(
+        walls,
+        startCell,
+        speed,
+        grid.diagonals
+    );
+
+    if (cells.size === 0) return;
+
+    ctx.save();
+    ctx.fillStyle = RANGE_FILL;
+    ctx.beginPath();
+
+    for (const key of cells.keys()) {
+        const [cellX, cellY] = key.split(",").map(Number);
+        const rect = mapRectToScreen(
+            {
+                x: grid.offsetX + cellX * grid.size,
+                y: grid.offsetY + cellY * grid.size,
+                w: grid.size,
+                h: grid.size,
+            },
+            viewport,
+            width,
+            height
+        );
+
+        if (
+            rect.x + rect.w < 0 ||
+            rect.y + rect.h < 0 ||
+            rect.x > width ||
+            rect.y > height
+        ) {
+            continue;
+        }
+
+        ctx.rect(rect.x, rect.y, rect.w, rect.h);
+    }
+
+    ctx.fill();
+    ctx.restore();
+}
+
+function drawTokenSpeedLabel(
+    ctx,
+    token,
+    grid,
+    viewport,
+    width,
+    height
+) {
+    const rect = mapRectToScreen(
+        tokenMapRect(token, grid),
+        viewport,
+        width,
+        height
+    );
+
+    const speed = Number(token.speed);
+    const text = `${Number.isFinite(speed) ? Math.round(speed) : 0} фт`;
+    const fontSize = 12;
+
+    ctx.save();
+    ctx.font = `${fontSize}px "Segoe UI", system-ui, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "bottom";
+
+    const textWidth = ctx.measureText(text).width;
+    const centerX = rect.x + rect.w / 2;
+    const topY = rect.y - 6;
+
+    ctx.fillStyle = "rgba(0, 0, 0, 0.7)";
+    ctx.fillRect(
+        centerX - textWidth / 2 - 4,
+        topY - fontSize - 2,
+        textWidth + 8,
+        fontSize + 5
+    );
+    ctx.fillStyle = "#f0d9a0";
+    ctx.fillText(text, centerX, topY);
+    ctx.restore();
+}
+
 function drawCameraFrame(ctx, camera, viewport, width, height) {
     const rect = mapRectToScreen(
         { x: camera.x, y: camera.y, w: camera.w, h: camera.h },
@@ -547,6 +726,7 @@ export class MapView {
         this.campaignId = null;
         this.viewport = null; // используется только в роли master
         this.selectedTokenId = null;
+        this.wallPreview = null;
         // В диалоговом фоне токены не нужны — только карта и сетка
         this.showTokens = options.showTokens !== false;
 
@@ -611,6 +791,11 @@ export class MapView {
         this.requestRender();
     }
 
+    setWallPreview(wall) {
+        this.wallPreview = wall || null;
+        this.requestRender();
+    }
+
     requestRender() {
         if (this.frameId !== null) return;
         this.frameId = window.requestAnimationFrame(() => {
@@ -665,16 +850,89 @@ export class MapView {
 
         drawGrid(ctx, grid, viewport, width, height, mapImage);
 
+        const walls = Array.isArray(this.scene.walls)
+            ? this.scene.walls
+            : [];
+        const tokens = getTokens(this.scene);
+
+        // Радиус хода: у мастера — у выбранного токена; у игроков —
+        // у выбранного мастером токена (если showRange), либо у всех
+        // видимых токенов с showRange, когда никто не выбран
+        if (this.showTokens) {
+            if (this.role === "master") {
+                const selected = tokens.find(
+                    (token) => token.id === this.selectedTokenId
+                );
+                if (selected) {
+                    drawReachableCells(
+                        ctx,
+                        selected,
+                        walls,
+                        grid,
+                        viewport,
+                        width,
+                        height
+                    );
+                }
+            } else {
+                // Игроки: если мастер выбрал токен, показываем радиус
+                // только у него (при включённом showRange). Без фокуса —
+                // у всех видимых токенов с showRange, как раньше.
+                if (this.selectedTokenId) {
+                    const focused = tokens.find(
+                        (token) =>
+                            token &&
+                            token.id === this.selectedTokenId &&
+                            token.visible !== false &&
+                            token.showRange === true
+                    );
+                    if (focused) {
+                        drawReachableCells(
+                            ctx,
+                            focused,
+                            walls,
+                            grid,
+                            viewport,
+                            width,
+                            height
+                        );
+                    }
+                } else {
+                    for (const token of tokens) {
+                        if (
+                            token.visible === false ||
+                            token.showRange !== true
+                        ) {
+                            continue;
+                        }
+                        drawReachableCells(
+                            ctx,
+                            token,
+                            walls,
+                            grid,
+                            viewport,
+                            width,
+                            height
+                        );
+                    }
+                }
+            }
+        }
+
+        if (this.role === "master" || this.scene.showWalls === true) {
+            drawWalls(ctx, walls, grid, viewport, width, height);
+        }
+
         if (this.showTokens) {
             // Токены: у игроков скрытые не рисуются;
             // выбранный рисуется последним
-            const allTokens = getTokens(this.scene).filter(
+            const visibleTokens = tokens.filter(
                 (token) => this.role !== "players" || token.visible !== false
             );
-            const ordered = allTokens
+            const ordered = visibleTokens
                 .filter((token) => token.id !== this.selectedTokenId)
                 .concat(
-                    allTokens.filter(
+                    visibleTokens.filter(
                         (token) => token.id === this.selectedTokenId
                     )
                 );
@@ -699,6 +957,31 @@ export class MapView {
         }
 
         if (this.role === "master") {
+            const selected = tokens.find(
+                (token) => token.id === this.selectedTokenId
+            );
+            if (selected) {
+                drawTokenSpeedLabel(
+                    ctx,
+                    selected,
+                    grid,
+                    viewport,
+                    width,
+                    height
+                );
+            }
+
+            if (this.wallPreview) {
+                drawWallPreview(
+                    ctx,
+                    this.wallPreview,
+                    grid,
+                    viewport,
+                    width,
+                    height
+                );
+            }
+
             const camera = cameraFromScene(this.scene, mapImage);
             drawCameraFrame(ctx, camera, viewport, width, height);
         }

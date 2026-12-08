@@ -360,6 +360,66 @@ body {
     touch-action: none;
 }
 
+/* Переключатель инструментов карты */
+.map-editor-tools {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    z-index: 6;
+    display: flex;
+    gap: 4px;
+    padding: 4px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 6px;
+    background: rgba(15, 15, 22, 0.8);
+    backdrop-filter: blur(4px);
+}
+
+.map-tool-btn {
+    padding: 5px 9px;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-dim);
+    font: inherit;
+    font-size: 11px;
+    cursor: pointer;
+}
+
+.map-tool-btn:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text);
+}
+
+.map-tool-btn.active {
+    border-color: var(--accent);
+    background: var(--accent-bg);
+    color: var(--accent-text);
+}
+
+.map-tool-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+
+.editor-check {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text);
+    cursor: pointer;
+    user-select: none;
+}
+
+.editor-check input {
+    width: 14px;
+    height: 14px;
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+}
+
 /* ------------------------------------------------------------------ */
 /* Панель редактора карты                                              */
 /* ------------------------------------------------------------------ */
@@ -937,6 +997,483 @@ body {
 .talk-btn:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
+}
+
+/* ------------------------------------------------------------------ */
+/* Вкладка «Бои» и редактор боя                                        */
+/* ------------------------------------------------------------------ */
+
+.battle-panel {
+    overflow-y: auto;
+    padding-right: 2px;
+}
+
+.battle-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.battle-empty {
+    padding: 4px 2px;
+    font-size: 12px;
+    color: var(--text-dim);
+}
+
+.battle-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 5px 6px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--panel-raised);
+}
+
+.battle-row.active {
+    border-color: var(--accent);
+    background: var(--accent-bg);
+}
+
+.battle-select {
+    flex: 1;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.battle-select:hover {
+    color: var(--accent-text);
+}
+
+.battle-row .token-action {
+    flex: 0 0 auto;
+}
+
+/* Оверлей редактора боя в предпросмотре */
+
+.battle-editor {
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px;
+    background: #0d0d13;
+    overflow: hidden;
+}
+
+.battle-editor-toolbar {
+    flex: 0 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+
+.battle-editor-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.battle-editor-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+}
+
+.battle-tool-btn {
+    padding: 4px 7px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--panel-raised);
+    color: var(--text);
+    font: inherit;
+    font-size: 10px;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.battle-tool-btn:hover:not(:disabled) {
+    background: #2c2c38;
+}
+
+.battle-tool-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+
+.battle-save-indicator {
+    margin-left: auto;
+    font-size: 10px;
+    color: var(--text-dim);
+}
+
+.battle-save-indicator.saving {
+    color: var(--accent-text);
+}
+
+.battle-save-indicator.error {
+    color: var(--fail);
+}
+
+.battle-save-indicator.quick {
+    color: var(--text-dim);
+}
+
+.battle-editor-columns {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    gap: 8px;
+}
+
+.battle-editor-column {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 5px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--panel);
+}
+
+.battle-editor-column-title {
+    flex: 0 0 auto;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--text-dim);
+}
+
+.battle-editor-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.battle-editor-empty {
+    font-size: 11px;
+    color: var(--text-dim);
+    padding: 4px 2px;
+}
+
+.battle-editor-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 4px 5px;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    background: var(--panel-raised);
+}
+
+.battle-row-top {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.battle-row-thumb {
+    flex: 0 0 auto;
+    width: 24px;
+    height: 24px;
+    border-radius: 3px;
+    background: #0b0b0f;
+    object-fit: cover;
+}
+
+.battle-row-name {
+    flex: 1;
+    min-width: 0;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.battle-row-dead.dead {
+    color: var(--fail);
+    border-color: var(--fail);
+}
+
+.battle-row-hp {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    flex-wrap: wrap;
+}
+
+.battle-hp-change {
+    padding: 1px 4px;
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    background: var(--panel);
+    color: var(--text);
+    font: inherit;
+    font-size: 9px;
+    cursor: pointer;
+}
+
+.battle-hp-change:hover {
+    background: #2c2c38;
+}
+
+.battle-hp-value {
+    min-width: 34px;
+    text-align: center;
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--text);
+}
+
+.battle-hp-delta {
+    width: 38px;
+    padding: 1px 3px;
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    background: var(--panel);
+    color: var(--text);
+    font: inherit;
+    font-size: 9px;
+    text-align: center;
+}
+
+.battle-hp-apply {
+    padding: 1px 4px;
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    background: var(--panel);
+    color: var(--text-dim);
+    font: inherit;
+    font-size: 9px;
+    cursor: pointer;
+}
+
+.battle-hp-apply:hover {
+    background: #2c2c38;
+    color: var(--text);
+}
+
+.battle-row-toggles {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 7px;
+    font-size: 9px;
+    color: var(--text-dim);
+}
+
+.battle-row-toggles label {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    cursor: pointer;
+    user-select: none;
+}
+
+.battle-row-toggles input {
+    width: 11px;
+    height: 11px;
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+}
+
+.battle-row-ac {
+    margin-left: auto;
+    color: var(--text);
+    font-weight: 600;
+}
+
+/* Форма добавления участника */
+
+.battle-add-form {
+    position: absolute;
+    inset: 8px;
+    z-index: 10;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border: 1px solid var(--accent);
+    border-radius: 8px;
+    background: #14141c;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.7);
+    overflow-y: auto;
+}
+
+.battle-add-title {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--accent-text);
+}
+
+.battle-add-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+    gap: 6px;
+}
+
+.battle-add-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+}
+
+.battle-add-error {
+    font-size: 10px;
+    color: var(--fail);
+}
+
+/* ------------------------------------------------------------------ */
+/* Музыка                                                              */
+/* ------------------------------------------------------------------ */
+
+.music-panel {
+    overflow-y: auto;
+    padding-right: 2px;
+    gap: 10px;
+}
+
+.music-list {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.music-empty {
+    font-size: 12px;
+    color: var(--text-dim);
+    padding: 4px 2px;
+}
+
+.music-track {
+    width: 100%;
+    padding: 6px 7px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: var(--panel-raised);
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.music-track:hover {
+    background: #2c2c38;
+}
+
+.music-track.active {
+    border-color: var(--accent);
+    background: var(--accent-bg);
+    color: var(--accent-text);
+}
+
+.music-now {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-height: 16px;
+}
+
+.music-controls {
+    display: flex;
+    gap: 5px;
+}
+
+.music-controls .deck-btn {
+    flex: 1;
+    padding: 6px 4px;
+    font-size: 12px;
+}
+
+.music-volume-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--text-dim);
+}
+
+.music-volume-field input {
+    width: 100%;
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+}
+
+.battle-music-field {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10px;
+    color: var(--text-dim);
+}
+
+.battle-tool-select {
+    max-width: 160px;
+    padding: 3px 5px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--panel-raised);
+    color: var(--text);
+    font: inherit;
+    font-size: 10px;
+}
+
+/* Заметная кнопка разблокировки звука у мастера */
+.music-unlock-btn {
+    position: fixed;
+    top: 16px;
+    right: 16px;
+    z-index: 200;
+    padding: 12px 20px;
+    border: 1px solid #e05252;
+    border-radius: 8px;
+    background: linear-gradient(#c84444, #a92f2f);
+    color: #fff;
+    font: inherit;
+    font-size: 16px;
+    font-weight: 700;
+    cursor: pointer;
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.6);
+}
+
+.music-unlock-btn:hover {
+    filter: brightness(1.1);
 }
 
 /* ------------------------------------------------------------------ */

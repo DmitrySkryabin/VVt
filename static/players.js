@@ -2,6 +2,7 @@
 
 import { GameSocket } from "./common.js";
 import { MapView, assetUrl, loadImage } from "./mapview.js";
+import { MusicPlayer } from "./music.js";
 
 // ---------------------------------------------------------------------------
 // Настройка страницы
@@ -19,6 +20,32 @@ const isCue = params.get("cue") === "1";
 
 if (isPreview) {
     document.body.classList.add("preview");
+}
+
+// Звук играет только на полноэкранной странице /players
+// (не в preview, не в cue и не в любом iframe)
+const canPlayMusic =
+    !isPreview && !isCue && window.self === window.top;
+
+const playersMusicUnlock = document.getElementById(
+    "players-music-unlock"
+);
+
+let musicPlayer = null;
+
+if (canPlayMusic) {
+    musicPlayer = new MusicPlayer({
+        sink: "players",
+        onBlockedChange(blocked) {
+            playersMusicUnlock.hidden = !blocked;
+        },
+    });
+
+    playersMusicUnlock.addEventListener("click", () => {
+        musicPlayer.unlock();
+    });
+} else {
+    playersMusicUnlock.hidden = true;
 }
 
 // Допустимые режимы сцены
@@ -53,6 +80,12 @@ function ensureMapView() {
 function renderMap(state) {
     // Игроки видят только область камеры сцены (без служебных рамок мастера)
     const view = ensureMapView();
+    // Фокус мастера: если токен выбран, показываем радиус только его
+    view.setSelectedTokenId(
+        state && typeof state.focusTokenId === "string"
+            ? state.focusTokenId
+            : null
+    );
     view.setScene(state && state.sceneData, state && state.campaign);
 }
 
@@ -276,11 +309,334 @@ function renderDialogue(state) {
 }
 
 // ---------------------------------------------------------------------------
-// Заглушки остальных режимов
+// Бой
 // ---------------------------------------------------------------------------
 
+let battleView = null;
+let battleDom = null;
+const battleUnits = new Map(); // id -> элементы юнита
+const battlePrevHp = new Map();
+const battleFlashTimers = new Map();
+let battleLayoutFrame = null;
+
+function ensureBattleLayer() {
+    if (battleDom) return battleDom;
+
+    const bg = document.createElement("div");
+    bg.className = "battle-bg";
+
+    const canvas = document.createElement("canvas");
+    canvas.className = "battle-bg-canvas";
+    bg.appendChild(canvas);
+
+    const dim = document.createElement("div");
+    dim.className = "battle-dim";
+
+    const topBar = document.createElement("div");
+    topBar.className = "battle-bar battle-bar-top";
+    const bottomBar = document.createElement("div");
+    bottomBar.className = "battle-bar battle-bar-bottom";
+
+    const heroesSide = document.createElement("div");
+    heroesSide.className = "battle-side battle-side-heroes";
+    const enemiesSide = document.createElement("div");
+    enemiesSide.className = "battle-side battle-side-enemies";
+
+    layers.battle.replaceChildren(
+        bg,
+        dim,
+        topBar,
+        bottomBar,
+        heroesSide,
+        enemiesSide
+    );
+
+    battleView = new MapView(canvas, {
+        role: "players",
+        showTokens: false,
+    });
+
+    battleDom = {
+        bg,
+        canvas,
+        dim,
+        topBar,
+        bottomBar,
+        heroesSide,
+        enemiesSide,
+    };
+
+    return battleDom;
+}
+
+function createBattleUnit() {
+    const el = document.createElement("div");
+    el.className = "battle-unit";
+
+    const sprite = document.createElement("div");
+    sprite.className = "battle-sprite";
+
+    const bob = document.createElement("div");
+    bob.className = "battle-sprite-bob";
+
+    const img = document.createElement("img");
+    img.className = "battle-sprite-image";
+    img.alt = "";
+    img.addEventListener("load", scheduleBattleLayout);
+
+    bob.appendChild(img);
+    sprite.appendChild(bob);
+    el.appendChild(sprite);
+
+    const info = document.createElement("div");
+    info.className = "battle-unit-info";
+
+    const name = document.createElement("div");
+    name.className = "battle-unit-name";
+
+    const hpRow = document.createElement("div");
+    hpRow.className = "battle-hp-row";
+    const hpBar = document.createElement("div");
+    hpBar.className = "battle-hp-bar";
+    const hpFill = document.createElement("div");
+    hpFill.className = "battle-hp-fill";
+    const hpText = document.createElement("span");
+    hpText.className = "battle-hp-text";
+    hpBar.append(hpFill, hpText);
+    hpRow.appendChild(hpBar);
+
+    const acRow = document.createElement("div");
+    acRow.className = "battle-ac-row";
+    const acShield = document.createElement("span");
+    acShield.className = "battle-ac-shield";
+    acRow.appendChild(acShield);
+
+    info.append(name, hpRow, acRow);
+    el.appendChild(info);
+
+    return {
+        el,
+        sprite,
+        bob,
+        img,
+        name,
+        hpRow,
+        hpFill,
+        hpText,
+        acRow,
+        acShield,
+    };
+}
+
+function flashBattleUnit(unit, id) {
+    unit.el.classList.remove("damage-flash");
+    void unit.el.offsetWidth;
+    unit.el.classList.add("damage-flash");
+
+    const existing = battleFlashTimers.get(id);
+    if (existing) clearTimeout(existing);
+
+    const timer = setTimeout(() => {
+        unit.el.classList.remove("damage-flash");
+        battleFlashTimers.delete(id);
+    }, 360);
+    battleFlashTimers.set(id, timer);
+}
+
+function updateBattleUnit(unit, combatant, campaignId, index) {
+    const side =
+        combatant.side === "enemies" ? "enemies" : "heroes";
+
+    const imageUrl = assetUrl(campaignId, combatant.image);
+    const imageKey = imageUrl || "";
+    if (unit.img.dataset.imageKey !== imageKey) {
+        unit.img.dataset.imageKey = imageKey;
+        if (imageUrl) {
+            unit.img.src = imageUrl;
+        } else {
+            unit.img.removeAttribute("src");
+        }
+    }
+
+    const flip =
+        typeof combatant.flip === "boolean"
+            ? combatant.flip
+            : side === "enemies";
+    unit.img.classList.toggle("battle-sprite-flipped", flip);
+
+    unit.name.textContent = combatant.name || "";
+
+    const dead = Boolean(combatant.dead);
+    unit.el.classList.toggle("dead", dead);
+
+    const hpMaxRaw = Number(combatant.hpMax);
+    const hpMax =
+        Number.isFinite(hpMaxRaw) && hpMaxRaw > 0 ? hpMaxRaw : 0;
+    const hpRaw = Number(combatant.hp);
+    const hp = Number.isFinite(hpRaw)
+        ? Math.min(Math.max(hpRaw, 0), hpMax)
+        : 0;
+    const fraction = hpMax > 0 ? hp / hpMax : 0;
+
+    unit.hpFill.style.width = `${fraction * 100}%`;
+    unit.hpFill.style.backgroundColor = `hsl(${Math.round(
+        fraction * 120
+    )}, 70%, 45%)`;
+    unit.hpText.textContent = `${hp}/${hpMax}`;
+    unit.hpRow.hidden = dead || !combatant.showHp;
+
+    const acRaw = Number(combatant.ac);
+    unit.acShield.textContent = String(
+        Number.isFinite(acRaw) ? acRaw : 0
+    );
+    unit.acRow.hidden = !combatant.showAc;
+
+    const previousHp = battlePrevHp.get(combatant.id);
+    if (previousHp !== undefined && hp < previousHp) {
+        flashBattleUnit(unit, combatant.id);
+    }
+    battlePrevHp.set(combatant.id, hp);
+
+    unit.bob.style.animationDelay = `${-((index * 0.37) % 2.5)}s`;
+    unit.el.dataset.side = side;
+}
+
+function battleSpriteHeight(count) {
+    if (count <= 0) return 35;
+    return Math.max(
+        35,
+        Math.min(72, 72 * Math.pow(0.82, count - 1))
+    );
+}
+
+function applyBattleSideMetrics(sideEl, count) {
+    sideEl.style.setProperty(
+        "--battle-unit-height",
+        `${battleSpriteHeight(count)}vh`
+    );
+}
+
+function applyBattleUnitOrder(sideEl, units) {
+    const current = Array.from(sideEl.children);
+    const same =
+        current.length === units.length &&
+        current.every((element, index) => element === units[index]);
+
+    if (same) return;
+
+    // appendChild переносит существующий элемент, не пересоздавая его
+    for (const unit of units) {
+        sideEl.appendChild(unit);
+    }
+}
+
+function scheduleBattleLayout() {
+    if (battleLayoutFrame !== null) return;
+
+    battleLayoutFrame = window.requestAnimationFrame(() => {
+        battleLayoutFrame = null;
+        applyBattleOverlap();
+    });
+}
+
+function applyBattleOverlap() {
+    if (!battleDom) return;
+
+    for (const side of [battleDom.heroesSide, battleDom.enemiesSide]) {
+        const units = Array.from(
+            side.querySelectorAll(".battle-unit")
+        );
+
+        for (const unit of units) {
+            unit.style.marginLeft = "";
+        }
+
+        if (units.length < 2) continue;
+
+        const available = side.clientWidth;
+        if (available <= 0) continue;
+
+        const widths = units.map(
+            (unit) => unit.getBoundingClientRect().width
+        );
+        const total = widths.reduce((sum, value) => sum + value, 0);
+        if (total <= 0 || total <= available) continue;
+
+        let overlap =
+            (total - available) / (units.length - 1);
+        const maxOverlap = Math.max(...widths) * 0.55;
+        overlap = Math.min(overlap, maxOverlap);
+
+        if (overlap <= 0) continue;
+
+        for (let index = 1; index < units.length; index += 1) {
+            units[index].style.marginLeft = `${-overlap}px`;
+        }
+    }
+}
+
 function renderBattle(state) {
-    layers.battle.innerHTML = '<div class="mode-title">БОЙ</div>';
+    const dom = ensureBattleLayer();
+
+    // Фон: размытая карта текущей сцены, как в диалоге
+    battleView.setScene(state && state.sceneData, state && state.campaign);
+
+    const battle = state && state.battle;
+    const combatants =
+        battle && Array.isArray(battle.combatants)
+            ? battle.combatants
+            : [];
+
+    const seen = new Set();
+    const sideUnits = { heroes: [], enemies: [] };
+
+    combatants.forEach((combatant, index) => {
+        if (!combatant || !combatant.id || seen.has(combatant.id)) {
+            return;
+        }
+        seen.add(combatant.id);
+
+        let unit = battleUnits.get(combatant.id);
+        if (!unit) {
+            unit = createBattleUnit();
+            unit.el.dataset.id = combatant.id;
+            battleUnits.set(combatant.id, unit);
+        }
+
+        updateBattleUnit(
+            unit,
+            combatant,
+            state && state.campaign,
+            index
+        );
+
+        const side =
+            combatant.side === "enemies" ? "enemies" : "heroes";
+        sideUnits[side].push(unit.el);
+    });
+
+    // Удаляем участников, которых больше нет в бою
+    for (const [id, unit] of Array.from(battleUnits.entries())) {
+        if (seen.has(id)) continue;
+
+        unit.el.remove();
+        battleUnits.delete(id);
+        battlePrevHp.delete(id);
+
+        const flashTimer = battleFlashTimers.get(id);
+        if (flashTimer) {
+            clearTimeout(flashTimer);
+            battleFlashTimers.delete(id);
+        }
+    }
+
+    applyBattleUnitOrder(dom.heroesSide, sideUnits.heroes);
+    applyBattleUnitOrder(dom.enemiesSide, sideUnits.enemies);
+
+    applyBattleSideMetrics(dom.heroesSide, sideUnits.heroes.length);
+    applyBattleSideMetrics(dom.enemiesSide, sideUnits.enemies.length);
+
+    scheduleBattleLayout();
 }
 
 function renderBlank(state) {
@@ -342,13 +698,20 @@ if (isCue) {
     // Обычный экран игроков и панель «На столе»: состояние с сервера
     new GameSocket("players", {
         onMessage(message) {
-            if (message.type === "state" && message.state) {
-                applyState(message.state);
+            if (message.type !== "state" || !message.state) return;
+
+            if (musicPlayer) {
+                musicPlayer.setState(message.state.music);
             }
+
+            applyState(message.state);
         },
     });
 }
 
-// Создаём DOM диалога заранее, чтобы CSS-переходы входа
+window.addEventListener("resize", scheduleBattleLayout);
+
+// Создаём DOM диалога и боя заранее, чтобы CSS-переходы входа
 // отрабатывали при первом же переключении режима
 ensureDialogueLayer();
+ensureBattleLayer();

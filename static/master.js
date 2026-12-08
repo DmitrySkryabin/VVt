@@ -3,6 +3,14 @@
 
 import { GameSocket } from "./common.js";
 import {
+    MusicPlayer,
+    normalizeMusicState,
+} from "./music.js";
+import {
+    normalizeWalls,
+    removeWallEdge,
+} from "./movement.js";
+import {
     MapView,
     assetUrl,
     loadImage,
@@ -11,6 +19,7 @@ import {
     cameraFromScene,
     fitViewport,
     screenToMap,
+    mapToScreen,
     mapRectToScreen,
     mapToCell,
     snapToCellCenter,
@@ -28,6 +37,7 @@ const STORAGE_CAMPAIGN = "vtt.master.campaignId";
 const STORAGE_SCENE = "vtt.master.sceneId";
 const STORAGE_MODE = "vtt.master.previewMode";
 const STORAGE_AUTO_LIVE = "vtt.master.autoLive";
+const STORAGE_MUSIC_SINK = "vtt.master.musicSink";
 
 // Настройки редактора
 const SAVE_DELAY_MS = 500;
@@ -48,6 +58,10 @@ let previewState = {
     scene: null,
     sceneData: null,
     dialogue: null,
+    battle: null,
+    // Токен, выбранный мастером: игроки показывают его радиус,
+    // если для токена включён показ радиуса. В файл сцены не пишется.
+    focusTokenId: null,
 };
 
 // Эфир — то, что реально на экране игроков.
@@ -58,6 +72,9 @@ let programState = {
     scene: null,
     sceneData: null,
     dialogue: null,
+    battle: null,
+    focusTokenId: null,
+    music: createDefaultMusicState(),
 };
 
 // Пользователь уже выводил что-то на стол в этой сессии.
@@ -81,10 +98,38 @@ let selectedTokenId = null;
 let mapFiles = [];
 let tokenFiles = [];
 let npcFiles = [];
+let musicFiles = [];
 let editingNpcId = null;
+
+// Бои
+let encounters = []; // [{ id, name }]
+let currentEncounterId = null;
+let isQuickBattle = false;
+let currentEncounterRaw = null;
+let battleSaveTimer = null;
+let battlePendingRevision = 0;
+let battleSavedRevision = 0;
+let battleSaveChain = Promise.resolve();
+
+// Идентичность выбранного боя для "тот же бой в эфире".
+// Для быстрого боя id == null, поэтому сравниваем токен выбора.
+let battleSelectionToken = 0;
+let programBattleToken = null;
+
+// Пока мастер не получил серверное состояние, команды музыки
+// не отправляем, чтобы не затереть mode/scene дефолтами
+let programStateLoaded = false;
+let pendingMusicState = null;
 
 // Перетаскивание на canvas
 let dragState = null;
+
+// Инструмент карты: tokens | walls | erase
+let mapTool = "tokens";
+
+// История действий редактора стен (храним массивы стен до действия)
+const wallUndoStack = [];
+const WALL_UNDO_LIMIT = 50;
 
 // Автосохранение сцены
 let saveTimer = null;
@@ -125,6 +170,14 @@ const tokenListEl = document.getElementById("token-list");
 const fitViewBtn = document.getElementById("fit-view-btn");
 const cameraWholeMapBtn = document.getElementById("camera-whole-map-btn");
 const saveIndicator = document.getElementById("save-indicator");
+const mapToolButtons = Array.from(
+    document.querySelectorAll(".map-tool-btn")
+);
+const sceneShowWallsInput = document.getElementById(
+    "scene-show-walls"
+);
+const gridDiagonalsSelect = document.getElementById("grid-diagonals");
+const tokenRangeBtn = document.getElementById("token-range-btn");
 
 // Диалог в предпросмотре
 const dialogueControls = document.getElementById("dialogue-controls");
@@ -147,6 +200,55 @@ const npcColorInput = document.getElementById("npc-color-input");
 const npcCancelBtn = document.getElementById("npc-cancel-btn");
 const npcError = document.getElementById("npc-error");
 
+// Вкладка «Бои»
+const battleListEl = document.getElementById("battle-list");
+const newBattleBtn = document.getElementById("new-battle-btn");
+const quickBattleBtn = document.getElementById("quick-battle-btn");
+
+// Редактор боя
+const battleEditorEl = document.getElementById("battle-editor");
+const battleEditorName = document.getElementById("battle-editor-name");
+const battleSaveAsBtn = document.getElementById("battle-save-as-btn");
+const battleAddOpenBtn = document.getElementById("battle-add-open-btn");
+const enemiesHpToggle = document.getElementById("enemies-hp-toggle");
+const enemiesAcToggle = document.getElementById("enemies-ac-toggle");
+const battleSaveIndicator = document.getElementById(
+    "battle-save-indicator"
+);
+const battleHeroesList = document.getElementById("battle-heroes-list");
+const battleEnemiesList = document.getElementById("battle-enemies-list");
+const battleAddForm = document.getElementById("battle-add-form");
+const battleAddImage = document.getElementById("battle-add-image");
+const battleAddName = document.getElementById("battle-add-name");
+const battleAddSide = document.getElementById("battle-add-side");
+const battleAddHp = document.getElementById("battle-add-hp");
+const battleAddAc = document.getElementById("battle-add-ac");
+const battleAddCountField = document.getElementById(
+    "battle-add-count-field"
+);
+const battleAddCount = document.getElementById("battle-add-count");
+const battleAddCancel = document.getElementById("battle-add-cancel");
+const battleAddError = document.getElementById("battle-add-error");
+const battleMusicSelect = document.getElementById("battle-music-select");
+
+// Музыка
+const musicListEl = document.getElementById("music-list");
+const musicRefreshBtn = document.getElementById("music-refresh-btn");
+const musicNowEl = document.getElementById("music-now");
+const musicPauseBtn = document.getElementById("music-pause-btn");
+const musicStopBtn = document.getElementById("music-stop-btn");
+const musicVolumeInput = document.getElementById("music-volume");
+const musicSinkSelect = document.getElementById("music-sink-select");
+const musicUnlockBtn = document.getElementById("music-unlock-btn");
+const sceneMusicSelect = document.getElementById("scene-music-select");
+
+const masterMusicPlayer = new MusicPlayer({
+    sink: "master",
+    onBlockedChange(blocked) {
+        musicUnlockBtn.hidden = !blocked;
+    },
+});
+
 // Canvas редактора. ResizeObserver внутри MapView следит за контейнером.
 const mapView = new MapView(editorCanvas, {
     role: "master",
@@ -162,7 +264,21 @@ const mapView = new MapView(editorCanvas, {
 new GameSocket("players", {
     onMessage(message) {
         if (message.type !== "state" || !message.state) return;
+
         programState = normalizeState(message.state);
+        ensureProgramMusicState();
+
+        // Музыкальные команды, сделанные до восстановления эфира,
+        // отправляем теперь — уже с настоящими mode/scene/battle
+        if (pendingMusicState) {
+            programState.music = pendingMusicState;
+            pendingMusicState = null;
+            programTakenOver = true;
+            socket.sendState(programState);
+        }
+
+        applyProgramMusicState();
+        programStateLoaded = true;
         updateProgramLabel();
     },
 });
@@ -196,6 +312,286 @@ function loadPreviewMode() {
     return MODES.includes(saved) ? saved : "blank";
 }
 
+function createDefaultMusicState() {
+    const savedSink = localStorage.getItem(STORAGE_MUSIC_SINK);
+    return {
+        track: null,
+        campaign: null,
+        playing: false,
+        volume: 0.8,
+        sink: savedSink === "players" ? "players" : "master",
+    };
+}
+
+function ensureProgramMusicState() {
+    if (!programState.music) {
+        programState.music = createDefaultMusicState();
+    }
+    return programState.music;
+}
+
+function clampMusicVolume(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return 0.8;
+    return Math.min(Math.max(number, 0), 1);
+}
+
+// Применение музыки из programState к локальному audio (master-страница)
+function applyProgramMusicState() {
+    const music = ensureProgramMusicState();
+
+    localStorage.setItem(STORAGE_MUSIC_SINK, music.sink);
+    masterMusicPlayer.setState(music);
+    renderMusicTab();
+}
+
+// Изменение музыки уходит игрокам сразу и не трогает остальные поля эфира
+function sendMusicState(nextMusic) {
+    programState = {
+        ...programState,
+        music: nextMusic,
+    };
+
+    masterMusicPlayer.setState(programState.music);
+    renderMusicTab();
+
+    if (!programStateLoaded) {
+        // Отправим, когда придёт серверное состояние эфира
+        pendingMusicState = nextMusic;
+        return;
+    }
+
+    programTakenOver = true;
+    socket.sendState(programState);
+}
+
+function musicTrackName(track) {
+    if (!track || typeof track !== "string") return "";
+    const parts = track.split("/");
+    return parts[parts.length - 1] || track;
+}
+
+function playMusicTrack(track) {
+    if (!currentCampaignId || typeof track !== "string" || !track) {
+        return;
+    }
+
+    const current = ensureProgramMusicState();
+
+    if (
+        current.track === track &&
+        current.campaign === currentCampaignId &&
+        current.playing
+    ) {
+        return;
+    }
+
+    sendMusicState({
+        ...current,
+        track,
+        campaign: currentCampaignId,
+        playing: true,
+    });
+}
+
+function toggleMusicPause() {
+    const current = ensureProgramMusicState();
+    if (!current.track) return;
+
+    sendMusicState({
+        ...current,
+        playing: !current.playing,
+    });
+}
+
+function stopMusic() {
+    const current = ensureProgramMusicState();
+    if (!current.track) return;
+
+    sendMusicState({
+        ...current,
+        track: null,
+        playing: false,
+    });
+}
+
+function changeMusicVolume(value) {
+    const current = ensureProgramMusicState();
+    const volume = clampMusicVolume(value);
+
+    if (current.volume === volume) return;
+
+    sendMusicState({
+        ...current,
+        volume,
+    });
+}
+
+function changeMusicSink(value) {
+    const sink = value === "players" ? "players" : "master";
+    const current = ensureProgramMusicState();
+
+    localStorage.setItem(STORAGE_MUSIC_SINK, sink);
+
+    if (current.sink === sink) return;
+
+    sendMusicState({
+        ...current,
+        sink,
+    });
+}
+
+// Какая музыка должна зазвучать при "На стол" (или null = не менять)
+function musicForGoLive() {
+    const current = ensureProgramMusicState();
+
+    let track = null;
+    if (previewState.mode === "battle" && previewState.battle) {
+        track = previewState.battle.music || null;
+    } else if (previewState.mode === "map" && previewState.sceneData) {
+        track = previewState.sceneData.music || null;
+    }
+
+    if (!track || !previewState.campaign) {
+        return current;
+    }
+
+    if (
+        current.track !== track ||
+        current.campaign !== previewState.campaign
+    ) {
+        return {
+            ...current,
+            track,
+            campaign: previewState.campaign,
+            playing: true,
+        };
+    }
+
+    if (!current.playing) {
+        return {
+            ...current,
+            playing: true,
+        };
+    }
+
+    // Нужный трек уже играет — не перезапускаем
+    return current;
+}
+
+function renderMusicTab() {
+    const music = ensureProgramMusicState();
+
+    if (music.track) {
+        const name = musicTrackName(music.track);
+        musicNowEl.textContent = music.playing
+            ? name
+            : `${name} (пауза)`;
+    } else {
+        musicNowEl.textContent = "ничего не играет";
+    }
+
+    musicPauseBtn.disabled = !music.track;
+    musicPauseBtn.textContent = music.playing
+        ? "пауза"
+        : "продолжить";
+    musicStopBtn.disabled = !music.track;
+    musicVolumeInput.value = String(
+        clampMusicVolume(music.volume)
+    );
+    musicSinkSelect.value = music.sink;
+
+    musicListEl.innerHTML = "";
+
+    if (!currentCampaignId) {
+        const empty = document.createElement("div");
+        empty.className = "music-empty";
+        empty.textContent = "кампания не выбрана";
+        musicListEl.appendChild(empty);
+        return;
+    }
+
+    if (musicFiles.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "music-empty";
+        empty.textContent = "треков нет";
+        musicListEl.appendChild(empty);
+        return;
+    }
+
+    for (const file of musicFiles) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "music-track";
+        button.textContent = file.name;
+        button.title = file.path;
+
+        if (
+            music.track === file.path &&
+            music.campaign === currentCampaignId
+        ) {
+            button.classList.add("active");
+        }
+
+        button.addEventListener("click", () => {
+            playMusicTrack(file.path);
+        });
+        musicListEl.appendChild(button);
+    }
+}
+
+function fillMusicSelect(select, currentValue) {
+    select.innerHTML = "";
+
+    const emptyOption = document.createElement("option");
+    emptyOption.value = "";
+    emptyOption.textContent = "— нет —";
+    select.appendChild(emptyOption);
+
+    for (const file of musicFiles) {
+        const option = document.createElement("option");
+        option.value = file.path;
+        option.textContent = file.name;
+        select.appendChild(option);
+    }
+
+    const value = currentValue || "";
+    if (value && !musicFiles.some((file) => file.path === value)) {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = `${musicTrackName(value)} (нет в списке)`;
+        select.appendChild(option);
+    }
+
+    select.value = value;
+}
+
+function renderSceneMusicSelect() {
+    const scene = previewState.sceneData;
+    const current =
+        scene && typeof scene.music === "string" ? scene.music : "";
+
+    fillMusicSelect(sceneMusicSelect, current);
+    sceneMusicSelect.disabled = !scene;
+}
+
+function renderBattleMusicSelect() {
+    const battle = previewState.battle;
+    const current =
+        battle && typeof battle.music === "string"
+            ? battle.music
+            : "";
+
+    fillMusicSelect(battleMusicSelect, current);
+    battleMusicSelect.disabled = !battle;
+}
+
+function renderMusicUi() {
+    renderMusicTab();
+    renderSceneMusicSelect();
+    renderBattleMusicSelect();
+}
+
 function normalizeState(state) {
     return {
         mode: MODES.includes(state && state.mode) ? state.mode : "blank",
@@ -206,6 +602,15 @@ function normalizeState(state) {
             state && state.dialogue && typeof state.dialogue === "object"
                 ? state.dialogue
                 : null,
+        battle:
+            state && state.battle && typeof state.battle === "object"
+                ? state.battle
+                : null,
+        focusTokenId:
+            state && typeof state.focusTokenId === "string"
+                ? state.focusTokenId
+                : null,
+        music: normalizeMusicState(state && state.music),
     };
 }
 
@@ -301,7 +706,11 @@ function updatePreview(nextState, { auto = true } = {}) {
 // Изменение данных сцены без полной перерисовки формы.
 function commitSceneData(
     nextScene,
-    { live = false, refreshTokens = false, refreshFiles = false } = {}
+    {
+        liveEdit = null,
+        refreshTokens = false,
+        refreshFiles = false,
+    } = {}
 ) {
     if (!previewState.sceneData) return;
 
@@ -309,7 +718,9 @@ function commitSceneData(
 
     if (mapView) {
         mapView.setScene(nextScene, previewState.campaign);
-        mapView.setSelectedTokenId(selectedTokenId);
+        mapView.setSelectedTokenId(
+            mapTool === "tokens" ? selectedTokenId : null
+        );
     }
 
     if (refreshTokens) renderTokenList();
@@ -318,26 +729,72 @@ function commitSceneData(
     syncGridInputs();
     postPreviewToCue();
 
-    if (live) {
-        pushEditedSceneToProgram();
+    if (liveEdit) {
+        pushLiveSceneEdit(liveEdit, nextScene);
     }
 
     markSceneChanged();
 }
 
-// Токен или камера изменены — если эта же сцена сейчас на столе,
-// игроки видят изменение сразу.
-function pushEditedSceneToProgram() {
-    if (!isPreviewSceneOnAir()) return;
+// Живой эфир: перетаскивание токена, движение камеры и настройка
+// показа радиуса выбранного токена. Отправляем только эти поля,
+// не затирая остальные данные сцены (стены, showWalls и прочие
+// правки по-прежнему ждут «На стол»).
+function pushLiveSceneEdit(edit, previewScene) {
+    if (!isPreviewSceneOnAir() || !edit) return;
+    if (
+        !programState.sceneData ||
+        typeof programState.sceneData !== "object"
+    ) {
+        return;
+    }
+
+    const nextScene = structuredClone(programState.sceneData);
+    let nextFocus = programState.focusTokenId || null;
+
+    if (edit.type === "camera") {
+        nextScene.camera = structuredClone(previewScene.camera);
+    } else if (edit.type === "token") {
+        const previewToken = getTokens(previewScene).find(
+            (token) => token && token.id === edit.tokenId
+        );
+        if (!previewToken) return;
+
+        const programTokens = Array.isArray(nextScene.tokens)
+            ? nextScene.tokens
+            : [];
+        const programToken = programTokens.find(
+            (token) => token && token.id === edit.tokenId
+        );
+        // Новый токен, которого ещё нет в эфире, не добавляем
+        if (!programToken) return;
+
+        programToken.x = previewToken.x;
+        programToken.y = previewToken.y;
+    } else if (edit.type === "token-range") {
+        const programTokens = Array.isArray(nextScene.tokens)
+            ? nextScene.tokens
+            : [];
+        const programToken = programTokens.find(
+            (token) => token && token.id === edit.tokenId
+        );
+        // Новый токен появится в эфире только после «На стол»
+        if (!programToken) return;
+
+        programToken.showRange = Boolean(edit.showRange);
+        // Настройка относится к выбранному токену — игроки
+        // сразу показывают (или скрывают) его радиус
+        nextFocus = edit.tokenId;
+    } else {
+        return;
+    }
 
     programState = {
         ...programState,
-        campaign: previewState.campaign,
-        scene: previewState.scene,
-        sceneData: structuredClone(previewState.sceneData),
+        sceneData: nextScene,
+        focusTokenId: nextFocus,
     };
     programTakenOver = true;
-    updateProgramLabel();
     socket.sendState(programState);
 }
 
@@ -350,8 +807,19 @@ function goLive() {
         nextState.dialogue.talking = false;
     }
 
+    // Музыка — отдельный канал: привязки сцены/боя применяются здесь,
+    // а без привязки текущая музыка не меняется
+    nextState.music = musicForGoLive();
+
     programState = nextState;
+    programBattleToken = nextState.battle
+        ? battleSelectionToken
+        : null;
     programTakenOver = true;
+
+    masterMusicPlayer.setState(programState.music);
+    renderMusicTab();
+
     updateProgramLabel();
     socket.sendState(programState);
 }
@@ -454,15 +922,26 @@ function setPreviewMode(mode) {
 // ---------------------------------------------------------------------------
 
 function updateEditorVisibility() {
-    const showEditor = previewState.mode === "map";
-    mapEditorEl.hidden = !showEditor;
-    previewFrame.hidden = showEditor;
+    const showMapEditor = previewState.mode === "map";
+    const showBattleEditor = previewState.mode === "battle";
 
-    if (!showEditor && dragState) {
+    mapEditorEl.hidden = !showMapEditor;
+    battleEditorEl.hidden = !showBattleEditor;
+    previewFrame.hidden = showMapEditor || showBattleEditor;
+
+    if (!showMapEditor && dragState) {
         dragState = null;
     }
 
-    if (showEditor && mapView) {
+    if (!showMapEditor && mapView) {
+        mapView.setWallPreview(null);
+    }
+
+    if (!showBattleEditor) {
+        closeBattleAddForm();
+    }
+
+    if (showMapEditor && mapView) {
         mapView.setViewport(masterView);
         mapView.requestRender();
     }
@@ -477,6 +956,9 @@ function renderPreviewUi() {
     syncEditorForm();
     renderNpcList();
     updateDialogueControls();
+    renderBattleList();
+    renderBattleEditor();
+    renderMusicTab();
 }
 
 // ---------------------------------------------------------------------------
@@ -529,6 +1011,16 @@ function npcsUrl(campaignId) {
 
 function npcUrl(campaignId, npcId) {
     return `${npcsUrl(campaignId)}/${encodeURIComponent(npcId)}`;
+}
+
+function encountersUrl(campaignId) {
+    return `${campaignUrl(campaignId)}/encounters`;
+}
+
+function encounterUrl(campaignId, encounterId) {
+    return `${encountersUrl(campaignId)}/${encodeURIComponent(
+        encounterId
+    )}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -633,8 +1125,11 @@ async function refreshCampaignList() {
 }
 
 function updateCampaignControls() {
-    newSceneBtn.disabled = !currentCampaignId;
-    newNpcBtn.disabled = !currentCampaignId;
+    const hasCampaign = Boolean(currentCampaignId);
+    newSceneBtn.disabled = !hasCampaign;
+    newNpcBtn.disabled = !hasCampaign;
+    newBattleBtn.disabled = !hasCampaign;
+    quickBattleBtn.disabled = !hasCampaign;
 }
 
 async function loadSceneInfo(campaignId, sceneIds) {
@@ -656,18 +1151,22 @@ async function loadFileLists() {
         mapFiles = [];
         tokenFiles = [];
         npcFiles = [];
+        musicFiles = [];
         renderFileSelects();
         refreshNpcFormFiles();
+        refreshBattleAddFormFiles();
+        renderMusicUi();
         return;
     }
 
     const campaignId = currentCampaignId;
 
     try {
-        const [maps, tokens, npcs] = await Promise.all([
+        const [maps, tokens, npcs, music] = await Promise.all([
             fetchJson(filesUrl(campaignId, "maps")),
             fetchJson(filesUrl(campaignId, "tokens")),
             fetchJson(filesUrl(campaignId, "npc")),
+            fetchJson(filesUrl(campaignId, "music")),
         ]);
 
         if (currentCampaignId !== campaignId) return;
@@ -675,17 +1174,21 @@ async function loadFileLists() {
         mapFiles = Array.isArray(maps) ? maps : [];
         tokenFiles = Array.isArray(tokens) ? tokens : [];
         npcFiles = Array.isArray(npcs) ? npcs : [];
+        musicFiles = Array.isArray(music) ? music : [];
     } catch (error) {
         console.error("Не удалось загрузить список файлов:", error);
         if (currentCampaignId === campaignId) {
             mapFiles = [];
             tokenFiles = [];
             npcFiles = [];
+            musicFiles = [];
         }
     }
 
     renderFileSelects();
     refreshNpcFormFiles();
+    refreshBattleAddFormFiles();
+    renderMusicUi();
 
     // Файлы могли появиться — пробуем загрузить картинки ещё раз
     syncEditor();
@@ -705,8 +1208,16 @@ function isValidCamera(camera) {
 // сохраняя все неизвестные поля.
 function buildSceneData(raw, image) {
     const source = raw && typeof raw === "object" ? raw : {};
-    const grid = getGrid(source);
+    const rawGrid =
+        source.grid && typeof source.grid === "object"
+            ? source.grid
+            : {};
+    // Сохраняем неизвестные поля grid, нормализуя известные
+    const grid = { ...rawGrid, ...getGrid(source) };
     const tokens = Array.isArray(source.tokens) ? source.tokens : [];
+    const walls = normalizeWalls(
+        Array.isArray(source.walls) ? source.walls : []
+    );
 
     let camera;
 
@@ -732,6 +1243,12 @@ function buildSceneData(raw, image) {
         version: source.version ?? 1,
         name: typeof source.name === "string" ? source.name : "",
         map: typeof source.map === "string" && source.map ? source.map : null,
+        music:
+            typeof source.music === "string" && source.music
+                ? source.music
+                : null,
+        showWalls: Boolean(source.showWalls),
+        walls,
         grid,
         tokens,
         camera,
@@ -740,6 +1257,7 @@ function buildSceneData(raw, image) {
 
 async function selectCampaign(campaignId, sceneToOpen = null, options = {}) {
     await flushPendingSave();
+    await flushPendingBattleSave();
 
     let campaign;
     try {
@@ -758,11 +1276,20 @@ async function selectCampaign(campaignId, sceneToOpen = null, options = {}) {
     mapFiles = [];
     tokenFiles = [];
     npcFiles = [];
+    musicFiles = [];
+    encounters = [];
+    currentEncounterId = null;
+    isQuickBattle = false;
+    currentEncounterRaw = null;
+    battleSelectionToken += 1;
     dragState = null;
     closeNpcForm();
+    closeBattleAddForm();
+    resetBattleSaveState("none");
+    resetWallEditorState();
     fitMasterView(null);
 
-    // Смена кампании сбрасывает сцену и диалог предпросмотра,
+    // Смена кампании сбрасывает сцену, диалог и бой предпросмотра,
     // но не меняет эфир.
     updatePreview(
         {
@@ -771,6 +1298,8 @@ async function selectCampaign(campaignId, sceneToOpen = null, options = {}) {
             scene: null,
             sceneData: null,
             dialogue: null,
+            battle: null,
+            focusTokenId: null,
         },
         { auto: false }
     );
@@ -778,9 +1307,10 @@ async function selectCampaign(campaignId, sceneToOpen = null, options = {}) {
     currentScenes = [];
     renderSceneList();
     renderNpcList();
+    renderBattleList();
     updateCampaignControls();
 
-    await loadFileLists();
+    await Promise.all([loadFileLists(), loadEncounterList()]);
 
     const sceneIds = Array.isArray(currentCampaign.scenes)
         ? currentCampaign.scenes
@@ -834,6 +1364,7 @@ async function openScene(sceneId, { auto = true } = {}) {
     if (!currentCampaignId) return;
 
     await flushPendingSave();
+    resetWallEditorState();
 
     let raw;
     try {
@@ -858,6 +1389,7 @@ async function openScene(sceneId, { auto = true } = {}) {
             campaign: currentCampaignId,
             scene: sceneId,
             sceneData,
+            focusTokenId: null,
         },
         { auto }
     );
@@ -1204,6 +1736,1026 @@ async function deleteNpc(npc) {
 }
 
 // ---------------------------------------------------------------------------
+// Бои: файлы, состояние и автосохранение
+// ---------------------------------------------------------------------------
+
+function setBattleSaveStatus(status) {
+    const labels = {
+        saved: "сохранено",
+        saving: "сохраняется",
+        error: "ошибка сохранения",
+        quick: "не сохранено",
+        none: "нет боя",
+    };
+
+    battleSaveIndicator.textContent = labels[status] || labels.none;
+    battleSaveIndicator.className = "battle-save-indicator";
+
+    if (status === "saving") {
+        battleSaveIndicator.classList.add("saving");
+    } else if (status === "error") {
+        battleSaveIndicator.classList.add("error");
+    } else if (status === "quick") {
+        battleSaveIndicator.classList.add("quick");
+    }
+}
+
+function resetBattleSaveState(status = "none") {
+    if (battleSaveTimer !== null) {
+        clearTimeout(battleSaveTimer);
+        battleSaveTimer = null;
+    }
+
+    battlePendingRevision = 0;
+    battleSavedRevision = 0;
+    setBattleSaveStatus(status);
+}
+
+function battleOnAirSame() {
+    if (
+        programState.mode !== "battle" ||
+        !programState.battle ||
+        !previewState.battle
+    ) {
+        return false;
+    }
+
+    const programId = programState.battle.id ?? null;
+    const previewId = previewState.battle.id ?? null;
+
+    if (previewId !== null && programId === previewId) {
+        return true;
+    }
+
+    // Для быстрого боя id нет — совпадением считается только то,
+    // что бой не менялся с последнего «На стол»
+    if (previewId === null && programId === null) {
+        return battleSelectionToken === programBattleToken;
+    }
+
+    return false;
+}
+
+// Живые изменения HP / видимости / «мёртв».
+// Добавляем/убираем только поля у уже существующих на столе участников.
+function pushLiveBattleUpdates(updates) {
+    if (!battleOnAirSame() || !Array.isArray(updates) || !updates.length) {
+        return;
+    }
+
+    const byId = new Map(
+        updates.map((update) => [update.id, update.fields])
+    );
+
+    const programCombatants = Array.isArray(
+        programState.battle.combatants
+    )
+        ? programState.battle.combatants
+        : [];
+
+    let changed = false;
+
+    const nextCombatants = programCombatants.map((combatant) => {
+        if (!combatant || !byId.has(combatant.id)) {
+            return combatant;
+        }
+        changed = true;
+        return {
+            ...combatant,
+            ...byId.get(combatant.id),
+        };
+    });
+
+    if (!changed) return;
+
+    programState = {
+        ...programState,
+        battle: {
+            ...programState.battle,
+            combatants: nextCombatants,
+        },
+    };
+    programTakenOver = true;
+    socket.sendState(programState);
+}
+
+function buildEncounterPayload() {
+    const battle = previewState.battle;
+    const base =
+        currentEncounterRaw && typeof currentEncounterRaw === "object"
+            ? currentEncounterRaw
+            : {};
+
+    return {
+        ...base,
+        version: base.version ?? 1,
+        name: battle ? battle.name : base.name || "",
+        combatants: battle
+            ? structuredClone(battle.combatants || [])
+            : [],
+        music:
+            battle && typeof battle.music === "string" && battle.music
+                ? battle.music
+                : null,
+    };
+}
+
+function markBattleChanged() {
+    if (!previewState.battle) return;
+
+    if (isQuickBattle || !currentEncounterId) {
+        setBattleSaveStatus("quick");
+        return;
+    }
+
+    battlePendingRevision += 1;
+    setBattleSaveStatus("saving");
+
+    if (battleSaveTimer !== null) {
+        clearTimeout(battleSaveTimer);
+    }
+    battleSaveTimer = setTimeout(() => {
+        battleSaveTimer = null;
+        enqueueBattleSave();
+    }, SAVE_DELAY_MS);
+}
+
+function enqueueBattleSave() {
+    const campaignId = currentCampaignId;
+    const encounterId = currentEncounterId;
+
+    if (
+        !campaignId ||
+        !encounterId ||
+        isQuickBattle ||
+        !previewState.battle
+    ) {
+        return battleSaveChain;
+    }
+
+    const revision = battlePendingRevision;
+    const payload = buildEncounterPayload();
+
+    battleSaveChain = battleSaveChain.then(async () => {
+        try {
+            await fetchJson(
+                encounterUrl(campaignId, encounterId),
+                {
+                    method: "PUT",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(payload),
+                }
+            );
+
+            battleSavedRevision = Math.max(
+                battleSavedRevision,
+                revision
+            );
+            if (battleSavedRevision >= battlePendingRevision) {
+                setBattleSaveStatus("saved");
+            }
+        } catch (error) {
+            console.error("Не удалось сохранить бой:", error);
+            setBattleSaveStatus("error");
+        }
+    });
+
+    return battleSaveChain;
+}
+
+async function flushPendingBattleSave() {
+    if (battleSaveTimer !== null) {
+        clearTimeout(battleSaveTimer);
+        battleSaveTimer = null;
+        enqueueBattleSave();
+    }
+    await battleSaveChain;
+}
+
+async function loadEncounterList() {
+    if (!currentCampaignId) {
+        encounters = [];
+        renderBattleList();
+        return;
+    }
+
+    const campaignId = currentCampaignId;
+
+    try {
+        const data = await fetchJson(encountersUrl(campaignId));
+        if (currentCampaignId !== campaignId) return;
+        encounters = Array.isArray(data) ? data : [];
+    } catch (error) {
+        console.error("Не удалось загрузить список боёв:", error);
+        if (currentCampaignId === campaignId) {
+            encounters = [];
+        }
+    }
+
+    renderBattleList();
+}
+
+function renderBattleList() {
+    battleListEl.innerHTML = "";
+
+    if (!currentCampaignId) {
+        const empty = document.createElement("div");
+        empty.className = "battle-empty";
+        empty.textContent = "кампания не выбрана";
+        battleListEl.appendChild(empty);
+        return;
+    }
+
+    if (encounters.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "battle-empty";
+        empty.textContent = "боёв пока нет";
+        battleListEl.appendChild(empty);
+        return;
+    }
+
+    for (const encounter of encounters) {
+        const row = document.createElement("div");
+        row.className = "battle-row";
+        if (encounter.id === currentEncounterId) {
+            row.classList.add("active");
+        }
+
+        const selectButton = document.createElement("button");
+        selectButton.type = "button";
+        selectButton.className = "battle-select";
+        selectButton.textContent = encounter.name || encounter.id;
+        selectButton.title = encounter.name || encounter.id;
+        selectButton.addEventListener("click", () => {
+            void loadBattleEncounter(encounter.id);
+        });
+        row.appendChild(selectButton);
+
+        const deleteButton = document.createElement("button");
+        deleteButton.type = "button";
+        deleteButton.className = "token-action";
+        deleteButton.textContent = "удалить";
+        deleteButton.addEventListener("click", () => {
+            void deleteBattleEncounter(encounter);
+        });
+        row.appendChild(deleteButton);
+
+        battleListEl.appendChild(row);
+    }
+}
+
+function normalizeBattle(raw) {
+    return {
+        id:
+            raw && typeof raw.id === "string" && raw.id
+                ? raw.id
+                : null,
+        name: raw && typeof raw.name === "string" ? raw.name : "",
+        combatants:
+            raw && Array.isArray(raw.combatants)
+                ? structuredClone(raw.combatants)
+                : [],
+        music:
+            raw && typeof raw.music === "string" && raw.music
+                ? raw.music
+                : null,
+    };
+}
+
+async function loadBattleEncounter(encounterId) {
+    if (!currentCampaignId) return;
+
+    await flushPendingBattleSave();
+
+    let raw;
+    try {
+        raw = await fetchJson(
+            encounterUrl(currentCampaignId, encounterId)
+        );
+    } catch (error) {
+        console.error("Не удалось открыть бой:", error);
+        alert(`Не удалось открыть бой: ${error.message}`);
+        return;
+    }
+
+    currentEncounterId = encounterId;
+    isQuickBattle = false;
+    currentEncounterRaw = structuredClone(raw);
+    battleSelectionToken += 1;
+
+    const battle = normalizeBattle(raw);
+    battle.id = encounterId;
+    if (!battle.name) {
+        battle.name = encounterId;
+    }
+
+    closeBattleAddForm();
+    resetBattleSaveState("saved");
+
+    updatePreview(
+        {
+            ...previewState,
+            mode: "battle",
+            battle,
+        },
+        { auto: true }
+    );
+
+    renderBattleList();
+}
+
+async function startQuickBattle() {
+    if (!currentCampaignId) return;
+
+    await flushPendingBattleSave();
+
+    currentEncounterId = null;
+    isQuickBattle = true;
+    currentEncounterRaw = {
+        version: 1,
+        name: "Быстрый бой",
+        combatants: [],
+        music: null,
+    };
+    battleSelectionToken += 1;
+
+    const battle = {
+        id: null,
+        name: "Быстрый бой",
+        combatants: [],
+        music: null,
+    };
+
+    closeBattleAddForm();
+    resetBattleSaveState("quick");
+
+    updatePreview(
+        {
+            ...previewState,
+            mode: "battle",
+            battle,
+        },
+        { auto: true }
+    );
+
+    renderBattleList();
+}
+
+async function createBattleEncounter() {
+    if (!currentCampaignId) return;
+
+    const name = prompt("Название боя");
+    if (name === null) return;
+
+    const trimmed = name.trim();
+    if (!trimmed) return;
+
+    try {
+        await flushPendingBattleSave();
+
+        const created = await postJson(
+            encountersUrl(currentCampaignId),
+            { name: trimmed }
+        );
+
+        await loadEncounterList();
+        await loadBattleEncounter(created.id);
+    } catch (error) {
+        console.error("Не удалось создать бой:", error);
+        alert(`Не удалось создать бой: ${error.message}`);
+    }
+}
+
+async function deleteBattleEncounter(encounter) {
+    if (!currentCampaignId || !encounter || !encounter.id) return;
+
+    if (!confirm(`Удалить бой «${encounter.name || encounter.id}»?`)) {
+        return;
+    }
+
+    try {
+        if (currentEncounterId === encounter.id) {
+            await flushPendingBattleSave();
+        }
+
+        await fetchJson(
+            encounterUrl(currentCampaignId, encounter.id),
+            { method: "DELETE" }
+        );
+
+        if (currentEncounterId === encounter.id) {
+            currentEncounterId = null;
+            isQuickBattle = false;
+            currentEncounterRaw = null;
+            battleSelectionToken += 1;
+
+            previewState = { ...previewState, battle: null };
+            postPreviewToCue();
+            closeBattleAddForm();
+            resetBattleSaveState("none");
+            renderBattleEditor();
+        }
+
+        await loadEncounterList();
+    } catch (error) {
+        console.error("Не удалось удалить бой:", error);
+        alert(`Не удалось удалить бой: ${error.message}`);
+    }
+}
+
+async function saveQuickBattleAs() {
+    if (
+        !currentCampaignId ||
+        !isQuickBattle ||
+        !previewState.battle
+    ) {
+        return;
+    }
+
+    const name = prompt(
+        "Название боя",
+        previewState.battle.name || "Бой"
+    );
+    if (name === null) return;
+
+    const trimmed = name.trim();
+    if (!trimmed) return;
+
+    const campaignId = currentCampaignId;
+    let createdId = null;
+
+    try {
+        const created = await postJson(encountersUrl(campaignId), {
+            name: trimmed,
+        });
+        createdId = created.id;
+
+        const payload = {
+            version: 1,
+            name: trimmed,
+            combatants: structuredClone(
+                previewState.battle.combatants || []
+            ),
+            music:
+                typeof previewState.battle.music === "string"
+                    ? previewState.battle.music
+                    : null,
+        };
+
+        await fetchJson(encounterUrl(campaignId, createdId), {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+        });
+
+        currentEncounterId = createdId;
+        isQuickBattle = false;
+        currentEncounterRaw = structuredClone(payload);
+        battleSelectionToken += 1;
+
+        previewState = {
+            ...previewState,
+            battle: {
+                ...previewState.battle,
+                id: createdId,
+                name: trimmed,
+                music: payload.music,
+            },
+        };
+        postPreviewToCue();
+
+        resetBattleSaveState("saved");
+        renderBattleEditor();
+        await loadEncounterList();
+    } catch (error) {
+        console.error("Не удалось сохранить быстрый бой:", error);
+
+        if (createdId) {
+            try {
+                await fetchJson(
+                    encounterUrl(campaignId, createdId),
+                    { method: "DELETE" }
+                );
+            } catch {
+                // Не удалось убрать пустой файл — не мешаем пользователю
+            }
+        }
+
+        alert(`Не удалось сохранить бой: ${error.message}`);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Редактор боя
+// ---------------------------------------------------------------------------
+
+function renderBattleEditor() {
+    const battle = previewState.battle;
+    const combatants =
+        battle && Array.isArray(battle.combatants)
+            ? battle.combatants
+            : [];
+
+    battleEditorName.textContent = battle
+        ? battle.name || "бой"
+        : "нет боя";
+
+    battleAddOpenBtn.disabled = !battle;
+    battleSaveAsBtn.hidden = !(battle && isQuickBattle);
+
+    renderBattleMusicSelect();
+
+    const heroes = combatants.filter(
+        (combatant) =>
+            combatant && combatant.side !== "enemies"
+    );
+    const enemies = combatants.filter(
+        (combatant) =>
+            combatant && combatant.side === "enemies"
+    );
+
+    const allHpShown =
+        enemies.length > 0 &&
+        enemies.every((combatant) => Boolean(combatant.showHp));
+    const allAcShown =
+        enemies.length > 0 &&
+        enemies.every((combatant) => Boolean(combatant.showAc));
+
+    enemiesHpToggle.disabled = enemies.length === 0;
+    enemiesAcToggle.disabled = enemies.length === 0;
+
+    enemiesHpToggle.textContent = allHpShown
+        ? "скрыть HP врагам"
+        : "показать HP врагам";
+    enemiesAcToggle.textContent = allAcShown
+        ? "скрыть AC врагам"
+        : "показать AC врагам";
+
+    battleHeroesList.innerHTML = "";
+    battleEnemiesList.innerHTML = "";
+
+    if (!battle) {
+        setBattleSaveStatus("none");
+        closeBattleAddForm();
+
+        const heroesEmpty = document.createElement("div");
+        heroesEmpty.className = "battle-editor-empty";
+        heroesEmpty.textContent = "нет боя";
+        battleHeroesList.appendChild(heroesEmpty);
+
+        const enemiesEmpty = document.createElement("div");
+        enemiesEmpty.className = "battle-editor-empty";
+        enemiesEmpty.textContent = "нет боя";
+        battleEnemiesList.appendChild(enemiesEmpty);
+        return;
+    }
+
+    if (isQuickBattle) {
+        setBattleSaveStatus("quick");
+    }
+
+    if (heroes.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "battle-editor-empty";
+        empty.textContent = "героев нет";
+        battleHeroesList.appendChild(empty);
+    } else {
+        for (const combatant of heroes) {
+            battleHeroesList.appendChild(
+                createBattleEditorRow(combatant)
+            );
+        }
+    }
+
+    if (enemies.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "battle-editor-empty";
+        empty.textContent = "врагов нет";
+        battleEnemiesList.appendChild(empty);
+    } else {
+        for (const combatant of enemies) {
+            battleEnemiesList.appendChild(
+                createBattleEditorRow(combatant)
+            );
+        }
+    }
+}
+
+function createBattleEditorRow(combatant) {
+    const row = document.createElement("div");
+    row.className = "battle-editor-row";
+
+    const top = document.createElement("div");
+    top.className = "battle-row-top";
+
+    const imageUrl = assetUrl(currentCampaignId, combatant.image);
+    if (imageUrl) {
+        const thumb = document.createElement("img");
+        thumb.className = "battle-row-thumb";
+        thumb.src = imageUrl;
+        thumb.alt = "";
+        thumb.loading = "lazy";
+        top.appendChild(thumb);
+    } else {
+        const thumb = document.createElement("div");
+        thumb.className = "battle-row-thumb";
+        top.appendChild(thumb);
+    }
+
+    const name = document.createElement("span");
+    name.className = "battle-row-name";
+    name.textContent = combatant.name || "без имени";
+    name.title = combatant.name || "без имени";
+    top.appendChild(name);
+
+    const deadButton = document.createElement("button");
+    deadButton.type = "button";
+    deadButton.className = "token-action battle-row-dead";
+    if (combatant.dead) {
+        deadButton.classList.add("dead");
+    }
+    deadButton.textContent = combatant.dead ? "жив" : "мёртв";
+    deadButton.title = combatant.dead
+        ? "Вернуть в бой"
+        : "Считать мёртвым";
+    deadButton.addEventListener("click", () => {
+        setCombatantField(
+            combatant.id,
+            "dead",
+            !Boolean(combatant.dead)
+        );
+    });
+    top.appendChild(deadButton);
+
+    const deleteButton = document.createElement("button");
+    deleteButton.type = "button";
+    deleteButton.className = "token-action";
+    deleteButton.textContent = "×";
+    deleteButton.title = "Удалить участника";
+    deleteButton.addEventListener("click", () => {
+        deleteCombatant(combatant.id);
+    });
+    top.appendChild(deleteButton);
+
+    row.appendChild(top);
+
+    const hpLine = document.createElement("div");
+    hpLine.className = "battle-row-hp";
+
+    for (const [delta, label] of [
+        [-5, "−5"],
+        [-1, "−1"],
+        [1, "+1"],
+        [5, "+5"],
+    ]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "battle-hp-change";
+        button.textContent = label;
+        button.addEventListener("click", () => {
+            changeCombatantHp(combatant.id, delta);
+        });
+        hpLine.appendChild(button);
+
+        if (delta === -1) {
+            const hpValue = document.createElement("span");
+            hpValue.className = "battle-hp-value";
+            hpValue.textContent = `${Number(combatant.hp) || 0}/${
+                Number(combatant.hpMax) || 0
+            }`;
+            hpLine.appendChild(hpValue);
+        }
+    }
+
+    const deltaInput = document.createElement("input");
+    deltaInput.className = "battle-hp-delta";
+    deltaInput.type = "number";
+    deltaInput.step = "1";
+    deltaInput.placeholder = "±N";
+    hpLine.appendChild(deltaInput);
+
+    const applyButton = document.createElement("button");
+    applyButton.type = "button";
+    applyButton.className = "battle-hp-apply";
+    applyButton.textContent = "изм.";
+    const applyDelta = () => {
+        const value = Number(deltaInput.value);
+        if (!Number.isFinite(value) || value === 0) return;
+        changeCombatantHp(combatant.id, value);
+    };
+    applyButton.addEventListener("click", applyDelta);
+    deltaInput.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter") return;
+        event.preventDefault();
+        applyDelta();
+    });
+    hpLine.appendChild(applyButton);
+
+    row.appendChild(hpLine);
+
+    const toggles = document.createElement("div");
+    toggles.className = "battle-row-toggles";
+
+    const hpLabel = document.createElement("label");
+    const hpCheckbox = document.createElement("input");
+    hpCheckbox.type = "checkbox";
+    hpCheckbox.checked = Boolean(combatant.showHp);
+    hpCheckbox.title = "Показывать HP игрокам";
+    hpCheckbox.addEventListener("change", () => {
+        setCombatantField(
+            combatant.id,
+            "showHp",
+            hpCheckbox.checked
+        );
+    });
+    hpLabel.append(
+        hpCheckbox,
+        document.createTextNode("показывать HP")
+    );
+    toggles.appendChild(hpLabel);
+
+    const acLabel = document.createElement("label");
+    const acCheckbox = document.createElement("input");
+    acCheckbox.type = "checkbox";
+    acCheckbox.checked = Boolean(combatant.showAc);
+    acCheckbox.title = "Показывать AC игрокам";
+    acCheckbox.addEventListener("change", () => {
+        setCombatantField(
+            combatant.id,
+            "showAc",
+            acCheckbox.checked
+        );
+    });
+    acLabel.append(
+        acCheckbox,
+        document.createTextNode("показывать AC")
+    );
+    toggles.appendChild(acLabel);
+
+    const acValue = document.createElement("span");
+    acValue.className = "battle-row-ac";
+    acValue.textContent = `AC ${Number(combatant.ac) || 0}`;
+    toggles.appendChild(acValue);
+
+    row.appendChild(toggles);
+    return row;
+}
+
+function changeCombatantHp(combatantId, delta) {
+    const battle = previewState.battle;
+    if (!battle || !Array.isArray(battle.combatants)) return;
+
+    const index = battle.combatants.findIndex(
+        (combatant) => combatant && combatant.id === combatantId
+    );
+    if (index === -1) return;
+
+    const combatant = battle.combatants[index];
+    const hpMax = Math.max(
+        0,
+        Math.round(Number(combatant.hpMax) || 0)
+    );
+    const currentHp = Math.min(
+        Math.max(
+            Math.round(Number(combatant.hp) || 0),
+            0
+        ),
+        hpMax
+    );
+    const nextHp = Math.min(
+        Math.max(currentHp + Math.round(delta), 0),
+        hpMax
+    );
+
+    if (nextHp === currentHp) return;
+
+    const nextBattle = structuredClone(battle);
+    nextBattle.combatants[index].hp = nextHp;
+
+    updateBattlePreview(nextBattle, {
+        liveUpdates: [
+            { id: combatantId, fields: { hp: nextHp } },
+        ],
+    });
+}
+
+function setCombatantField(combatantId, field, value) {
+    const battle = previewState.battle;
+    if (!battle || !Array.isArray(battle.combatants)) return;
+
+    const index = battle.combatants.findIndex(
+        (combatant) => combatant && combatant.id === combatantId
+    );
+    if (index === -1) return;
+
+    const current = battle.combatants[index];
+    if (Boolean(current[field]) === Boolean(value)) return;
+
+    const nextBattle = structuredClone(battle);
+    nextBattle.combatants[index][field] = Boolean(value);
+
+    updateBattlePreview(nextBattle, {
+        liveUpdates: [
+            {
+                id: combatantId,
+                fields: { [field]: Boolean(value) },
+            },
+        ],
+    });
+}
+
+function toggleEnemiesField(field) {
+    const battle = previewState.battle;
+    if (!battle || !Array.isArray(battle.combatants)) return;
+
+    const enemies = battle.combatants.filter(
+        (combatant) =>
+            combatant && combatant.side === "enemies"
+    );
+    if (enemies.length === 0) return;
+
+    const target = !enemies.every((combatant) =>
+        Boolean(combatant[field])
+    );
+
+    const nextBattle = structuredClone(battle);
+    const updates = [];
+
+    for (const combatant of nextBattle.combatants) {
+        if (!combatant || combatant.side !== "enemies") continue;
+        if (Boolean(combatant[field]) === target) continue;
+
+        combatant[field] = target;
+        updates.push({
+            id: combatant.id,
+            fields: { [field]: target },
+        });
+    }
+
+    if (updates.length === 0) return;
+
+    updateBattlePreview(nextBattle, { liveUpdates: updates });
+}
+
+function deleteCombatant(combatantId) {
+    const battle = previewState.battle;
+    if (!battle || !Array.isArray(battle.combatants)) return;
+
+    const nextBattle = structuredClone(battle);
+    const before = nextBattle.combatants.length;
+    nextBattle.combatants = nextBattle.combatants.filter(
+        (combatant) =>
+            !(combatant && combatant.id === combatantId)
+    );
+
+    if (nextBattle.combatants.length === before) return;
+
+    // Удаление участника на стол мгновенно не уходит —
+    // только после «На стол»
+    updateBattlePreview(nextBattle);
+}
+
+function updateBattlePreview(nextBattle, { liveUpdates = null } = {}) {
+    if (!previewState.battle) return;
+
+    previewState = {
+        ...previewState,
+        battle: nextBattle,
+    };
+
+    postPreviewToCue();
+
+    if (liveUpdates) {
+        pushLiveBattleUpdates(liveUpdates);
+    }
+
+    renderBattleEditor();
+    markBattleChanged();
+}
+
+function makeCombatantId(combatants) {
+    const used = new Set(
+        combatants.map((combatant) => combatant && combatant.id)
+    );
+    let index = 1;
+    while (used.has(`c${index}`)) {
+        index += 1;
+    }
+    return `c${index}`;
+}
+
+function refreshBattleAddFormFiles() {
+    if (battleAddForm.hidden) return;
+
+    fillNpcSelectOptions(
+        battleAddImage,
+        battleAddImage.value,
+        false
+    );
+}
+
+function updateBattleAddSide() {
+    const isEnemies = battleAddSide.value === "enemies";
+    battleAddCountField.hidden = !isEnemies;
+    if (!isEnemies) {
+        battleAddCount.value = "1";
+    }
+}
+
+function openBattleAddForm() {
+    if (!previewState.battle) return;
+
+    battleAddError.hidden = true;
+    battleAddError.textContent = "";
+
+    battleAddName.value = "";
+    battleAddSide.value = "heroes";
+    battleAddHp.value = "10";
+    battleAddAc.value = "10";
+    battleAddCount.value = "1";
+    updateBattleAddSide();
+
+    fillNpcSelectOptions(
+        battleAddImage,
+        npcFiles.length > 0 ? npcFiles[0].path : "",
+        false
+    );
+
+    battleAddForm.hidden = false;
+    battleAddName.focus();
+}
+
+function closeBattleAddForm() {
+    battleAddForm.hidden = true;
+    battleAddError.hidden = true;
+    battleAddError.textContent = "";
+}
+
+function showBattleAddError(message) {
+    battleAddError.textContent = message;
+    battleAddError.hidden = false;
+}
+
+function submitBattleAdd(event) {
+    event.preventDefault();
+
+    if (!previewState.battle) return;
+
+    const image = battleAddImage.value;
+    if (!image) {
+        showBattleAddError("Выберите картинку");
+        return;
+    }
+
+    const name = battleAddName.value.trim();
+    if (!name) {
+        showBattleAddError("Введите имя");
+        return;
+    }
+
+    const side =
+        battleAddSide.value === "enemies" ? "enemies" : "heroes";
+
+    const hp = Math.max(0, Math.round(Number(battleAddHp.value) || 0));
+    const ac = Math.max(0, Math.round(Number(battleAddAc.value) || 0));
+
+    let count = 1;
+    if (side === "enemies") {
+        count = Math.round(Number(battleAddCount.value) || 1);
+        count = Math.min(Math.max(count, 1), 20);
+    }
+
+    const nextBattle = structuredClone(previewState.battle);
+    nextBattle.combatants = Array.isArray(nextBattle.combatants)
+        ? nextBattle.combatants
+        : [];
+
+    for (let index = 0; index < count; index += 1) {
+        const combatantId = makeCombatantId(nextBattle.combatants);
+        const displayName =
+            count > 1 ? `${name} ${index + 1}` : name;
+
+        nextBattle.combatants.push({
+            id: combatantId,
+            name: displayName,
+            side,
+            image,
+            hp,
+            hpMax: hp,
+            ac,
+            showHp: side === "heroes",
+            showAc: side === "heroes",
+            dead: false,
+        });
+    }
+
+    closeBattleAddForm();
+
+    // Добавление участников на стол мгновенно не уходит
+    updateBattlePreview(nextBattle);
+}
+
+// ---------------------------------------------------------------------------
 // Форма редактора: сетка, файлы, токены
 // ---------------------------------------------------------------------------
 
@@ -1293,6 +2845,7 @@ function renderFileSelects() {
 }
 
 function renderTokenList() {
+    updateTokenRangeButton();
     tokenListEl.innerHTML = "";
 
     const scene = previewState.sceneData;
@@ -1357,17 +2910,78 @@ function renderTokenList() {
 
 function syncEditorForm() {
     syncGridInputs();
+    syncSceneWallControls();
     renderFileSelects();
     renderTokenList();
+    renderSceneMusicSelect();
     syncEditorEnabled();
+}
+
+// Фокус радиуса хода: выбранный мастером токен. Игроки показывают
+// радиус только этого токена, если для него включён showRange.
+// Это состояние интерфейса — в файл сцены не попадает.
+function updateRangeFocus(tokenId) {
+    const nextFocus = tokenId || null;
+    const previousFocus = previewState.focusTokenId || null;
+
+    if (previousFocus !== nextFocus) {
+        previewState = { ...previewState, focusTokenId: nextFocus };
+        postPreviewToCue();
+    }
+
+    if (!isPreviewSceneOnAir() || !programState.sceneData) return;
+
+    const programTokens = getTokens(programState.sceneData);
+    const programToken = nextFocus
+        ? programTokens.find(
+              (token) => token && token.id === nextFocus
+          ) || null
+        : null;
+
+    const previewToken =
+        nextFocus && previewState.sceneData
+            ? getTokens(previewState.sceneData).find(
+                  (token) => token && token.id === nextFocus
+              ) || null
+            : null;
+
+    // Токен добавлен только в предпросмотре: в эфире его ещё нет.
+    // Запоминаем фокус для «На стол», но текущий эфир не трогаем.
+    if (nextFocus && (!previewToken || !programToken)) return;
+
+    let nextScene = null;
+    if (previewToken && programToken) {
+        const showRange = Boolean(previewToken.showRange);
+        if (Boolean(programToken.showRange) !== showRange) {
+            nextScene = structuredClone(programState.sceneData);
+            const nextToken = getTokens(nextScene).find(
+                (token) => token && token.id === nextFocus
+            );
+            nextToken.showRange = showRange;
+        }
+    }
+
+    const programFocus = programState.focusTokenId || null;
+    if (!nextScene && programFocus === nextFocus) return;
+
+    programState = {
+        ...programState,
+        ...(nextScene ? { sceneData: nextScene } : {}),
+        focusTokenId: nextFocus,
+    };
+    programTakenOver = true;
+    socket.sendState(programState);
 }
 
 function selectToken(tokenId) {
     selectedTokenId = tokenId;
     if (mapView) {
-        mapView.setSelectedTokenId(tokenId);
+        mapView.setSelectedTokenId(
+            mapTool === "tokens" ? tokenId : null
+        );
     }
     renderTokenList();
+    updateRangeFocus(tokenId);
 }
 
 function makeTokenId(tokens) {
@@ -1393,20 +3007,463 @@ function applyGridField(field, rawValue, { syncInputs = false } = {}) {
 
     activateMapPreview();
 
-    const grid = { ...getGrid(previewState.sceneData) };
+    const scene = previewState.sceneData;
+    const rawGrid =
+        scene.grid && typeof scene.grid === "object"
+            ? scene.grid
+            : {};
+    // Неизвестные поля grid сохраняются
+    const grid = { ...rawGrid, ...getGrid(scene) };
     if (field === "size") {
         grid.size = Math.max(1, Math.round(value));
     } else {
         grid[field] = Math.round(value);
     }
 
-    const nextScene = structuredClone(previewState.sceneData);
+    const nextScene = structuredClone(scene);
     nextScene.grid = grid;
     commitSceneData(nextScene);
 
     if (syncInputs) {
         syncGridInputs();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Инструменты карты: стены, ластик и радиус хода
+// ---------------------------------------------------------------------------
+
+function getSelectedToken() {
+    const scene = previewState.sceneData;
+    if (!scene || !selectedTokenId) return null;
+
+    return (
+        getTokens(scene).find(
+            (token) => token && token.id === selectedTokenId
+        ) || null
+    );
+}
+
+function updateTokenRangeButton() {
+    const token = getSelectedToken();
+
+    tokenRangeBtn.disabled = !token;
+    tokenRangeBtn.textContent =
+        token && token.showRange
+            ? "скрыть радиус у игроков"
+            : "показать игрокам радиус";
+    // Игроки видят радиус именно выбранного токена — это подсказка для мастера
+    tokenRangeBtn.title =
+        "Игроки видят радиус выбранного токена, если показ включён";
+}
+
+function toggleSelectedTokenRange() {
+    const scene = previewState.sceneData;
+    const token = getSelectedToken();
+    if (!scene || !token) return;
+
+    const nextScene = structuredClone(scene);
+    const nextToken = getTokens(nextScene).find(
+        (item) => item && item.id === token.id
+    );
+    if (!nextToken) return;
+
+    nextToken.showRange = !Boolean(token.showRange);
+    commitSceneData(nextScene, {
+        liveEdit: {
+            type: "token-range",
+            tokenId: token.id,
+            showRange: Boolean(nextToken.showRange),
+        },
+        refreshTokens: true,
+    });
+}
+
+function syncSceneWallControls() {
+    const scene = previewState.sceneData;
+    const grid = getGrid(scene);
+
+    sceneShowWallsInput.checked = Boolean(scene && scene.showWalls);
+    sceneShowWallsInput.disabled = !scene;
+
+    gridDiagonalsSelect.value = grid.diagonals;
+    gridDiagonalsSelect.disabled = !scene;
+}
+
+function setMapTool(tool) {
+    if (!["tokens", "walls", "erase"].includes(tool)) return;
+    if (mapTool === tool) return;
+
+    mapTool = tool;
+
+    if (dragState) {
+        try {
+            editorCanvas.releasePointerCapture(dragState.pointerId);
+        } catch {
+            // Игнорируем
+        }
+        dragState = null;
+    }
+
+    if (mapView) {
+        mapView.setWallPreview(null);
+        mapView.setSelectedTokenId(
+            tool === "tokens" ? selectedTokenId : null
+        );
+    }
+
+    editorCanvas.style.cursor =
+        tool === "tokens" ? "grab" : "crosshair";
+
+    for (const button of mapToolButtons) {
+        const active = button.dataset.mapTool === tool;
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-pressed", String(active));
+    }
+}
+
+function resetWallEditorState() {
+    wallUndoStack.length = 0;
+
+    if (mapView) {
+        mapView.setWallPreview(null);
+    }
+
+    if (
+        dragState &&
+        (dragState.type === "wall" || dragState.type === "erase")
+    ) {
+        dragState = null;
+    }
+}
+
+function pushWallUndo(walls) {
+    wallUndoStack.push(
+        structuredClone(normalizeWalls(walls))
+    );
+    if (wallUndoStack.length > WALL_UNDO_LIMIT) {
+        wallUndoStack.shift();
+    }
+}
+
+function applyWallState(walls) {
+    if (!previewState.sceneData) return;
+
+    const nextScene = structuredClone(previewState.sceneData);
+    nextScene.walls = normalizeWalls(walls);
+    commitSceneData(nextScene);
+}
+
+function wallSignature(walls) {
+    return JSON.stringify(normalizeWalls(walls));
+}
+
+function pointerNode(point) {
+    if (!previewState.sceneData || !masterView) return null;
+
+    const size = getEditorSize();
+    const mapPoint = screenToMap(
+        point.x,
+        point.y,
+        masterView,
+        size.width,
+        size.height
+    );
+    const cell = mapToCell(
+        mapPoint.x,
+        mapPoint.y,
+        getGrid(previewState.sceneData)
+    );
+
+    return {
+        x: Math.round(cell.x),
+        y: Math.round(cell.y),
+    };
+}
+
+function wallSegmentFromNodes(startNode, endNode) {
+    let x1 = startNode.x;
+    let y1 = startNode.y;
+    let x2 = endNode.x;
+    let y2 = endNode.y;
+
+    // По большей оси делаем отрезок строго горизонтальным/вертикальным
+    if (Math.abs(x2 - x1) >= Math.abs(y2 - y1)) {
+        y2 = y1;
+    } else {
+        x2 = x1;
+    }
+
+    if (x1 > x2) [x1, x2] = [x2, x1];
+    if (y1 > y2) [y1, y2] = [y2, y1];
+
+    if (x1 === x2 && y1 === y2) return null;
+
+    return { x1, y1, x2, y2 };
+}
+
+function startWallDrag(point, event) {
+    if (!previewState.sceneData || !masterView) return;
+
+    const startNode = pointerNode(point);
+    if (!startNode) return;
+
+    dragState = {
+        type: "wall",
+        pointerId: event.pointerId,
+        startNode,
+        currentSegment: null,
+        baseWalls: normalizeWalls(
+            previewState.sceneData.walls
+        ),
+    };
+
+    if (mapView) mapView.setWallPreview(null);
+    editorCanvas.style.cursor = "crosshair";
+
+    try {
+        editorCanvas.setPointerCapture(event.pointerId);
+    } catch {
+        // Игнорируем
+    }
+
+    event.preventDefault();
+}
+
+function updateWallDrag(point) {
+    if (!dragState || dragState.type !== "wall" || !masterView) {
+        return;
+    }
+
+    const node = pointerNode(point);
+    if (!node) return;
+
+    const segment = wallSegmentFromNodes(
+        dragState.startNode,
+        node
+    );
+    dragState.currentSegment = segment;
+
+    if (mapView) {
+        mapView.setWallPreview(segment);
+    }
+}
+
+function findWallEdgeAt(point) {
+    const scene = previewState.sceneData;
+    if (!scene || !masterView) return null;
+
+    const size = getEditorSize();
+    const grid = getGrid(scene);
+    const width = size.width;
+    const height = size.height;
+    const mapPoint = screenToMap(
+        point.x,
+        point.y,
+        masterView,
+        width,
+        height
+    );
+    const threshold = 12;
+    const walls = normalizeWalls(scene.walls);
+
+    let best = null;
+
+    for (const wall of walls) {
+        if (wall.y1 === wall.y2) {
+            const start = mapToScreen(
+                grid.offsetX + wall.x1 * grid.size,
+                grid.offsetY + wall.y1 * grid.size,
+                masterView,
+                width,
+                height
+            );
+            const end = mapToScreen(
+                grid.offsetX + wall.x2 * grid.size,
+                grid.offsetY + wall.y2 * grid.size,
+                masterView,
+                width,
+                height
+            );
+
+            const minX = Math.min(start.x, end.x);
+            const maxX = Math.max(start.x, end.x);
+            const projectionX = Math.min(
+                Math.max(point.x, minX),
+                maxX
+            );
+            const distance = Math.hypot(
+                point.x - projectionX,
+                point.y - start.y
+            );
+
+            if (
+                distance <= threshold &&
+                (!best || distance < best.distance)
+            ) {
+                const floatCellX =
+                    (mapPoint.x - grid.offsetX) / grid.size;
+                let edge = Math.floor(floatCellX);
+                edge = Math.min(
+                    Math.max(edge, wall.x1),
+                    wall.x2 - 1
+                );
+
+                best = {
+                    distance,
+                    x1: edge,
+                    y1: wall.y1,
+                    x2: edge + 1,
+                    y2: wall.y1,
+                };
+            }
+        } else {
+            const start = mapToScreen(
+                grid.offsetX + wall.x1 * grid.size,
+                grid.offsetY + wall.y1 * grid.size,
+                masterView,
+                width,
+                height
+            );
+            const end = mapToScreen(
+                grid.offsetX + wall.x2 * grid.size,
+                grid.offsetY + wall.y2 * grid.size,
+                masterView,
+                width,
+                height
+            );
+
+            const minY = Math.min(start.y, end.y);
+            const maxY = Math.max(start.y, end.y);
+            const projectionY = Math.min(
+                Math.max(point.y, minY),
+                maxY
+            );
+            const distance = Math.hypot(
+                point.x - start.x,
+                point.y - projectionY
+            );
+
+            if (
+                distance <= threshold &&
+                (!best || distance < best.distance)
+            ) {
+                const floatCellY =
+                    (mapPoint.y - grid.offsetY) / grid.size;
+                let edge = Math.floor(floatCellY);
+                edge = Math.min(
+                    Math.max(edge, wall.y1),
+                    wall.y2 - 1
+                );
+
+                best = {
+                    distance,
+                    x1: wall.x1,
+                    y1: edge,
+                    x2: wall.x1,
+                    y2: edge + 1,
+                };
+            }
+        }
+    }
+
+    if (!best) return null;
+
+    return {
+        x1: best.x1,
+        y1: best.y1,
+        x2: best.x2,
+        y2: best.y2,
+    };
+}
+
+function eraseAtPoint(point) {
+    if (!dragState || dragState.type !== "erase") return;
+    if (!previewState.sceneData) return;
+
+    const edge = findWallEdgeAt(point);
+    if (!edge) return;
+
+    const current = normalizeWalls(
+        previewState.sceneData.walls
+    );
+    const next = removeWallEdge(
+        current,
+        edge.x1,
+        edge.y1,
+        edge.x2,
+        edge.y2
+    );
+
+    if (wallSignature(next) === wallSignature(current)) {
+        return;
+    }
+
+    dragState.changed = true;
+    applyWallState(next);
+}
+
+function startEraseDrag(point, event) {
+    const scene = previewState.sceneData;
+    if (!scene || !masterView) return;
+
+    dragState = {
+        type: "erase",
+        pointerId: event.pointerId,
+        baseWalls: normalizeWalls(scene.walls),
+        changed: false,
+    };
+
+    if (mapView) mapView.setWallPreview(null);
+    editorCanvas.style.cursor = "crosshair";
+
+    try {
+        editorCanvas.setPointerCapture(event.pointerId);
+    } catch {
+        // Игнорируем
+    }
+
+    eraseAtPoint(point);
+    event.preventDefault();
+}
+
+function finishWallEditorDrag() {
+    if (!dragState) return;
+
+    if (dragState.type === "wall") {
+        const segment = dragState.currentSegment;
+
+        if (segment) {
+            const baseWalls = dragState.baseWalls || [];
+            const nextWalls = normalizeWalls([
+                ...baseWalls,
+                segment,
+            ]);
+
+            if (
+                wallSignature(nextWalls) !==
+                wallSignature(baseWalls)
+            ) {
+                pushWallUndo(baseWalls);
+                applyWallState(nextWalls);
+            }
+        }
+
+        if (mapView) mapView.setWallPreview(null);
+    } else if (dragState.type === "erase") {
+        if (dragState.changed) {
+            pushWallUndo(dragState.baseWalls);
+        }
+    }
+}
+
+function undoWallAction() {
+    if (wallUndoStack.length === 0) return;
+    if (!previewState.sceneData) return;
+
+    const walls = wallUndoStack.pop();
+    if (mapView) mapView.setWallPreview(null);
+    applyWallState(walls);
 }
 
 function toggleTokenVisibility(tokenId) {
@@ -1436,6 +3493,12 @@ function deleteToken(tokenId) {
 
     if (selectedTokenId === tokenId) {
         selectedTokenId = null;
+        // Удаление вступит в силу только после «На стол»:
+        // эфирный фокус не трогаем, но в предпросмотре его сбрасываем.
+        if (previewState.focusTokenId) {
+            previewState = { ...previewState, focusTokenId: null };
+            postPreviewToCue();
+        }
     }
 
     commitSceneData(nextScene, { refreshTokens: true });
@@ -1502,6 +3565,7 @@ function addToken() {
 
     selectedTokenId = token.id;
     commitSceneData(nextScene, { refreshTokens: true });
+    updateRangeFocus(token.id);
 }
 
 async function onMapFileChange() {
@@ -1562,7 +3626,9 @@ function showWholeMapCamera() {
 
     const nextScene = structuredClone(previewState.sceneData);
     nextScene.camera = camera;
-    commitSceneData(nextScene, { live: true });
+    commitSceneData(nextScene, {
+        liveEdit: { type: "camera" },
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1694,6 +3760,11 @@ function updateEditorCursor(point) {
         return;
     }
 
+    if (mapTool !== "tokens") {
+        editorCanvas.style.cursor = "crosshair";
+        return;
+    }
+
     const cameraRect = getCameraScreenRect();
 
     if (isOnCameraHandle(point, cameraRect)) {
@@ -1718,6 +3789,17 @@ function onEditorPointerDown(event) {
 
     const point = pointerPoint(event);
     const size = getEditorSize();
+
+    if (mapTool === "walls") {
+        startWallDrag(point, event);
+        return;
+    }
+
+    if (mapTool === "erase") {
+        startEraseDrag(point, event);
+        return;
+    }
+
     const cameraRect = getCameraScreenRect();
 
     if (isOnCameraHandle(point, cameraRect)) {
@@ -1785,6 +3867,16 @@ function onEditorPointerMove(event) {
 
     if (event.pointerId !== dragState.pointerId || !masterView) return;
 
+    if (dragState.type === "wall") {
+        updateWallDrag(point);
+        return;
+    }
+
+    if (dragState.type === "erase") {
+        eraseAtPoint(point);
+        return;
+    }
+
     const size = getEditorSize();
 
     if (dragState.type === "view") {
@@ -1829,7 +3921,12 @@ function onEditorPointerMove(event) {
 
         nextToken.x = position.x;
         nextToken.y = position.y;
-        commitSceneData(nextScene, { live: true });
+        commitSceneData(nextScene, {
+            liveEdit: {
+                type: "token",
+                tokenId: dragState.tokenId,
+            },
+        });
         return;
     }
 
@@ -1855,7 +3952,9 @@ function onEditorPointerMove(event) {
 
         const nextScene = structuredClone(previewState.sceneData);
         nextScene.camera = camera;
-        commitSceneData(nextScene, { live: true });
+        commitSceneData(nextScene, {
+            liveEdit: { type: "camera" },
+        });
         return;
     }
 
@@ -1868,12 +3967,18 @@ function onEditorPointerMove(event) {
 
         const nextScene = structuredClone(previewState.sceneData);
         nextScene.camera = camera;
-        commitSceneData(nextScene, { live: true });
+        commitSceneData(nextScene, {
+            liveEdit: { type: "camera" },
+        });
     }
 }
 
 function endEditorDrag(event) {
     if (!dragState) return;
+
+    if (event.pointerId !== dragState.pointerId) return;
+
+    finishWallEditorDrag();
 
     try {
         editorCanvas.releasePointerCapture(event.pointerId);
@@ -1934,7 +4039,9 @@ function syncEditor() {
 
     mapView.setScene(previewState.sceneData, previewState.campaign);
     mapView.setViewport(masterView);
-    mapView.setSelectedTokenId(selectedTokenId);
+    mapView.setSelectedTokenId(
+        mapTool === "tokens" ? selectedTokenId : null
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1970,7 +4077,8 @@ function setupEditorEvents() {
     editorCanvas.addEventListener("pointercancel", endEditorDrag);
     editorCanvas.addEventListener("pointerleave", () => {
         if (!dragState) {
-            editorCanvas.style.cursor = "grab";
+            editorCanvas.style.cursor =
+                mapTool === "tokens" ? "grab" : "crosshair";
         }
     });
     editorCanvas.addEventListener("wheel", onEditorWheel, { passive: false });
@@ -2053,6 +4161,122 @@ function setupEditorEvents() {
             setDialogueTalking(false);
         });
     }
+
+    // Бои
+    newBattleBtn.addEventListener("click", () => {
+        void createBattleEncounter();
+    });
+    quickBattleBtn.addEventListener("click", () => {
+        void startQuickBattle();
+    });
+
+    battleSaveAsBtn.addEventListener("click", () => {
+        void saveQuickBattleAs();
+    });
+
+    battleAddOpenBtn.addEventListener("click", openBattleAddForm);
+    battleAddForm.addEventListener("submit", submitBattleAdd);
+    battleAddCancel.addEventListener("click", closeBattleAddForm);
+    battleAddSide.addEventListener("change", updateBattleAddSide);
+
+    enemiesHpToggle.addEventListener("click", () => {
+        toggleEnemiesField("showHp");
+    });
+    enemiesAcToggle.addEventListener("click", () => {
+        toggleEnemiesField("showAc");
+    });
+
+    // Музыка
+    sceneMusicSelect.addEventListener("change", () => {
+        if (!previewState.sceneData) return;
+
+        const nextScene = structuredClone(previewState.sceneData);
+        nextScene.music = sceneMusicSelect.value || null;
+        commitSceneData(nextScene);
+    });
+
+    battleMusicSelect.addEventListener("change", () => {
+        if (!previewState.battle) return;
+
+        const nextBattle = structuredClone(previewState.battle);
+        nextBattle.music = battleMusicSelect.value || null;
+        updateBattlePreview(nextBattle);
+    });
+
+    musicRefreshBtn.addEventListener("click", () => {
+        void loadFileLists();
+    });
+
+    musicPauseBtn.addEventListener("click", toggleMusicPause);
+    musicStopBtn.addEventListener("click", stopMusic);
+
+    musicVolumeInput.addEventListener("input", () => {
+        changeMusicVolume(musicVolumeInput.value);
+    });
+
+    musicSinkSelect.addEventListener("change", () => {
+        changeMusicSink(musicSinkSelect.value);
+    });
+
+    musicUnlockBtn.addEventListener("click", () => {
+        masterMusicPlayer.unlock();
+    });
+
+    // Инструменты карты
+    for (const button of mapToolButtons) {
+        button.setAttribute(
+            "aria-pressed",
+            String(button.dataset.mapTool === mapTool)
+        );
+        button.addEventListener("click", () => {
+            setMapTool(button.dataset.mapTool);
+        });
+    }
+
+    sceneShowWallsInput.addEventListener("change", () => {
+        const scene = previewState.sceneData;
+        if (!scene) return;
+
+        const nextScene = structuredClone(scene);
+        nextScene.showWalls = sceneShowWallsInput.checked;
+        commitSceneData(nextScene);
+    });
+
+    gridDiagonalsSelect.addEventListener("change", () => {
+        const scene = previewState.sceneData;
+        if (!scene) return;
+
+        const rawGrid =
+            scene.grid && typeof scene.grid === "object"
+                ? scene.grid
+                : {};
+        const nextScene = structuredClone(scene);
+        nextScene.grid = {
+            ...rawGrid,
+            ...getGrid(scene),
+            diagonals:
+                gridDiagonalsSelect.value === "alternate"
+                    ? "alternate"
+                    : "simple",
+        };
+        commitSceneData(nextScene);
+    });
+
+    tokenRangeBtn.addEventListener("click", toggleSelectedTokenRange);
+
+    // Ctrl+Z — отмена последнего действия редактора стен
+    window.addEventListener("keydown", (event) => {
+        if (!(event.ctrlKey || event.metaKey)) return;
+        if (event.shiftKey || event.altKey) return;
+        if (String(event.key).toLowerCase() !== "z") return;
+        if (isTextEntryTarget(event.target)) return;
+        if (previewState.mode !== "map") return;
+        if (dragState) return;
+        if (wallUndoStack.length === 0) return;
+
+        event.preventDefault();
+        undoWallAction();
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2175,5 +4399,6 @@ setupEditorEvents();
 fitMasterView(null);
 highlightActiveMode();
 renderPreviewUi();
+applyProgramMusicState();
 setConnectionStatus(false);
 init();

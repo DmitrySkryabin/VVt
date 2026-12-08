@@ -610,6 +610,153 @@ def delete_npc(campaign_id: str, npc_id: str) -> dict[str, bool]:
     return {"ok": True}
 
 
+def encounter_dir(campaign_dir: Path) -> Path:
+    """Папка боёв кампании."""
+    return campaign_dir / "encounters"
+
+
+def encounter_path(campaign_dir: Path, encounter_id: str) -> Path:
+    """Безопасный путь файла боя."""
+    if not is_valid_id(encounter_id):
+        raise HTTPException(status_code=400, detail="Недопустимый id боя")
+
+    folder = encounter_dir(campaign_dir)
+    path = (folder / f"{encounter_id}.json").resolve()
+    if path.parent != folder.resolve():
+        raise HTTPException(status_code=400, detail="Недопустимый id боя")
+    return path
+
+
+def unique_encounter_id(campaign_dir: Path, name: str) -> str:
+    """Генерирует свободный id боя."""
+    base = slugify(name, "battle")
+    folder = encounter_dir(campaign_dir)
+    candidate = base
+    suffix = 2
+    while (folder / f"{candidate}.json").exists():
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+    return candidate
+
+
+@app.get("/api/campaigns/{campaign_id}/encounters")
+def list_encounters(campaign_id: str) -> list[dict[str, str]]:
+    """Список боёв: id и name."""
+    campaign_dir = campaign_path(campaign_id)
+    if not (campaign_dir / "campaign.json").is_file():
+        raise HTTPException(status_code=404, detail="Кампания не найдена")
+
+    folder = encounter_dir(campaign_dir)
+    if not folder.is_dir():
+        return []
+
+    items: list[dict[str, str]] = []
+    for path in folder.glob("*.json"):
+        encounter_id = path.stem
+        if not is_valid_id(encounter_id):
+            continue
+        try:
+            data = read_json(path)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        name = data.get("name")
+        items.append(
+            {
+                "id": encounter_id,
+                "name": name if isinstance(name, str) else encounter_id,
+            }
+        )
+
+    items.sort(key=lambda item: (item["name"].casefold(), item["id"]))
+    return items
+
+
+@app.post("/api/campaigns/{campaign_id}/encounters", status_code=201)
+def create_encounter(
+    campaign_id: str, payload: NamePayload
+) -> dict[str, str]:
+    """Создаёт пустой бой."""
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(
+            status_code=400, detail="Название боя не может быть пустым"
+        )
+
+    campaign_dir = campaign_path(campaign_id)
+    if not (campaign_dir / "campaign.json").is_file():
+        raise HTTPException(status_code=404, detail="Кампания не найдена")
+
+    folder = encounter_dir(campaign_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+
+    encounter_id = unique_encounter_id(campaign_dir, name)
+    atomic_write_json(
+        encounter_path(campaign_dir, encounter_id),
+        {"version": 1, "name": name, "combatants": []},
+    )
+    return {"id": encounter_id, "name": name}
+
+
+@app.get("/api/campaigns/{campaign_id}/encounters/{encounter_id}")
+def get_encounter(
+    campaign_id: str, encounter_id: str
+) -> dict[str, Any]:
+    """Возвращает файл боя целиком."""
+    campaign_dir = campaign_path(campaign_id)
+    path = encounter_path(campaign_dir, encounter_id)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Бой не найден")
+    try:
+        data = read_json(path)
+    except (OSError, json.JSONDecodeError) as error:
+        raise HTTPException(
+            status_code=500, detail="Файл боя повреждён"
+        ) from error
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=500, detail="Файл боя повреждён")
+    return data
+
+
+@app.put("/api/campaigns/{campaign_id}/encounters/{encounter_id}")
+def save_encounter(
+    campaign_id: str,
+    encounter_id: str,
+    payload: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    """Сохраняет бой целиком, не удаляя неизвестные поля."""
+    if "version" not in payload:
+        raise HTTPException(
+            status_code=400, detail="В бое обязательно поле version"
+        )
+
+    campaign_dir = campaign_path(campaign_id)
+    path = encounter_path(campaign_dir, encounter_id)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Бой не найден")
+
+    atomic_write_json(path, payload)
+    return payload
+
+
+@app.delete("/api/campaigns/{campaign_id}/encounters/{encounter_id}")
+def delete_encounter(
+    campaign_id: str, encounter_id: str
+) -> dict[str, bool]:
+    """Удаляет файл боя."""
+    campaign_dir = campaign_path(campaign_id)
+    path = encounter_path(campaign_dir, encounter_id)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Бой не найден")
+
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Бой не найден")
+    return {"ok": True}
+
+
 @app.put("/api/campaigns/{campaign_id}/scenes/{scene_id}")
 def save_scene(
     campaign_id: str,
