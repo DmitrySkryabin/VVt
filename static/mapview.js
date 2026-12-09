@@ -3,6 +3,34 @@
 // Здесь же собрана вся математика координат: клетки, пиксели карты, экран.
 
 import { normalizeWalls, reachableCells } from "./movement.js";
+import {
+    getGridCellCount,
+    isRevealed,
+    normalizeFog,
+} from "./fog.js";
+
+// ---------------------------------------------------------------------------
+// Пинг: рука и палка
+// ---------------------------------------------------------------------------
+
+// Кончик пальца в долях ширины/высоты картинки pointer.png.
+// Именно эта точка совпадает с точкой клика по карте.
+export const POINTER_HOTSPOT = { x: 0.10, y: 0.02 };
+
+// Точка на руке, откуда начинается процедурная палка (доли картинки).
+export const POINTER_WRIST = { x: 0.89, y: 0.86 };
+
+// Направление палки от руки: градусы от горизонтали, вниз-вправо.
+export const POINTER_ANGLE_DEG = 48;
+
+const POINTER_ICON_URL = "/assets/icons/pointer.png";
+
+const PING_STATE_MS = 4000;
+const PING_POKE_MS = 250;
+const PING_SWAY_PERIOD_MS = 800;
+const PING_FADE_START_MS = 3000;
+const PING_FADE_MS = 400;
+const PING_RING_MS = 1000;
 
 export const CAMERA_ASPECT = 16 / 9;
 
@@ -12,6 +40,9 @@ const GRID_LINE_COLOR = "rgba(255, 255, 255, 0.18)";
 const GAME_CAMERA_COLOR = "#ffd34d";
 const WALL_COLOR = "#ff7a45";
 const RANGE_FILL = "rgba(72, 220, 120, 0.28)";
+const FOG_PLAYER_COLOR = "#000000";
+const FOG_MASTER_COLOR = "rgba(0, 0, 0, 0.55)";
+const FOG_EDGE_COLOR = "rgba(235, 235, 250, 0.38)";
 
 // ---------------------------------------------------------------------------
 // Кэш картинок
@@ -640,6 +671,642 @@ function drawReachableCells(
     ctx.restore();
 }
 
+// Диапазон клеток, которые могут быть видны на экране (с запасом
+// в две клетки для сглаживания края тумана).
+function getVisibleCellRange(grid, viewport, gridCells) {
+    const firstX = Math.max(
+        0,
+        Math.floor((viewport.x - grid.offsetX) / grid.size) - 2
+    );
+    const lastX = Math.min(
+        gridCells.width - 1,
+        Math.ceil(
+            (viewport.x + viewport.w - grid.offsetX) / grid.size
+        ) + 2
+    );
+    const firstY = Math.max(
+        0,
+        Math.floor((viewport.y - grid.offsetY) / grid.size) - 2
+    );
+    const lastY = Math.min(
+        gridCells.height - 1,
+        Math.ceil(
+            (viewport.y + viewport.h - grid.offsetY) / grid.size
+        ) + 2
+    );
+
+    return { firstX, lastX, firstY, lastY };
+}
+
+function drawFog(ctx, fog, grid, viewport, width, height, role, gridCells) {
+    const cols = gridCells.width;
+    const rows = gridCells.height;
+    if (cols <= 0 || rows <= 0) return;
+
+    const range = getVisibleCellRange(grid, viewport, gridCells);
+
+    ctx.save();
+    ctx.beginPath();
+
+    let hasClosed = false;
+
+    for (let y = range.firstY; y <= range.lastY; y += 1) {
+        for (let x = range.firstX; x <= range.lastX; x += 1) {
+            if (isRevealed(fog, x, y)) continue;
+
+            const rect = mapRectToScreen(
+                {
+                    x: grid.offsetX + x * grid.size,
+                    y: grid.offsetY + y * grid.size,
+                    w: grid.size,
+                    h: grid.size,
+                },
+                viewport,
+                width,
+                height
+            );
+
+            ctx.rect(rect.x, rect.y, rect.w, rect.h);
+            hasClosed = true;
+        }
+    }
+
+    if (!hasClosed) {
+        ctx.restore();
+        return;
+    }
+
+    if (role === "players") {
+        // Игроки: непрозрачный туман с мягким краем.
+        const cellScreen = grid.size * (width / viewport.w);
+        const blur = Math.max(1.5, Math.min(10, cellScreen * 0.18));
+        ctx.filter = `blur(${blur}px)`;
+        ctx.fillStyle = FOG_PLAYER_COLOR;
+    } else {
+        // Мастер: полупрозрачный туман, карта видна под ним.
+        ctx.fillStyle = FOG_MASTER_COLOR;
+    }
+
+    ctx.fill();
+    ctx.restore();
+
+    if (role === "master") {
+        drawFogBorder(
+            ctx,
+            fog,
+            grid,
+            viewport,
+            width,
+            height,
+            gridCells
+        );
+    }
+}
+
+function drawFogBorder(
+    ctx,
+    fog,
+    grid,
+    viewport,
+    width,
+    height,
+    gridCells
+) {
+    const cols = gridCells.width;
+    const rows = gridCells.height;
+    const range = getVisibleCellRange(grid, viewport, gridCells);
+
+    ctx.save();
+    ctx.strokeStyle = FOG_EDGE_COLOR;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+
+    const addEdge = (x1, y1, x2, y2) => {
+        const start = mapToScreen(
+            x1,
+            y1,
+            viewport,
+            width,
+            height
+        );
+        const end = mapToScreen(
+            x2,
+            y2,
+            viewport,
+            width,
+            height
+        );
+        ctx.moveTo(start.x, start.y);
+        ctx.lineTo(end.x, end.y);
+    };
+
+    for (let y = range.firstY; y <= range.lastY; y += 1) {
+        for (let x = range.firstX; x <= range.lastX; x += 1) {
+            if (isRevealed(fog, x, y)) continue;
+
+            const x0 = grid.offsetX + x * grid.size;
+            const y0 = grid.offsetY + y * grid.size;
+            const x1 = x0 + grid.size;
+            const y1 = y0 + grid.size;
+
+            // Тонкая светлая линия только на границе с открытыми клетками
+            if (x > 0 && isRevealed(fog, x - 1, y)) {
+                addEdge(x0, y0, x0, y1);
+            }
+            if (x < cols - 1 && isRevealed(fog, x + 1, y)) {
+                addEdge(x1, y0, x1, y1);
+            }
+            if (y > 0 && isRevealed(fog, x, y - 1)) {
+                addEdge(x0, y0, x1, y0);
+            }
+            if (y < rows - 1 && isRevealed(fog, x, y + 1)) {
+                addEdge(x0, y1, x1, y1);
+            }
+        }
+    }
+
+    ctx.stroke();
+    ctx.restore();
+}
+
+function drawFogRectPreview(
+    ctx,
+    rect,
+    grid,
+    viewport,
+    width,
+    height
+) {
+    if (!rect) return;
+
+    const minX = Math.min(rect.x1, rect.x2);
+    const maxX = Math.max(rect.x1, rect.x2);
+    const minY = Math.min(rect.y1, rect.y2);
+    const maxY = Math.max(rect.y1, rect.y2);
+
+    const screenRect = mapRectToScreen(
+        {
+            x: grid.offsetX + minX * grid.size,
+            y: grid.offsetY + minY * grid.size,
+            w: (maxX - minX + 1) * grid.size,
+            h: (maxY - minY + 1) * grid.size,
+        },
+        viewport,
+        width,
+        height
+    );
+
+    ctx.save();
+    ctx.fillStyle =
+        rect.mode === "hide"
+            ? "rgba(255, 90, 90, 0.2)"
+            : "rgba(80, 230, 130, 0.2)";
+    ctx.strokeStyle = rect.mode === "hide" ? "#ff8a8a" : "#8dffb0";
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([6, 4]);
+    ctx.fillRect(screenRect.x, screenRect.y, screenRect.w, screenRect.h);
+    ctx.strokeRect(
+        screenRect.x,
+        screenRect.y,
+        screenRect.w,
+        screenRect.h
+    );
+    ctx.restore();
+}
+
+function hasActivePings(pings) {
+    if (!Array.isArray(pings)) return false;
+
+    const now = Date.now();
+
+    return pings.some((ping) => {
+        if (!ping) return false;
+
+        const t = Number(ping.t);
+        if (!Number.isFinite(t)) return false;
+
+        const age = now - t;
+        return age >= 0 && age < PING_STATE_MS;
+    });
+}
+
+function drawDrawings(
+    ctx,
+    drawings,
+    grid,
+    viewport,
+    width,
+    height
+) {
+    if (!Array.isArray(drawings) || drawings.length === 0) return;
+
+    const now = Date.now();
+    const scaleX = width / viewport.w;
+    const scaleY = height / viewport.h;
+    const scale = (scaleX + scaleY) / 2;
+
+    for (const stroke of drawings) {
+        if (!stroke || !Array.isArray(stroke.points)) continue;
+
+        if (stroke.ttl != null) {
+            const ttl = Number(stroke.ttl);
+            const t = Number(stroke.t);
+            if (
+                Number.isFinite(ttl) &&
+                Number.isFinite(t) &&
+                now - t > ttl
+            ) {
+                continue;
+            }
+        }
+
+        const rawWidth = Number(stroke.width);
+        const mapWidth =
+            Number.isFinite(rawWidth) && rawWidth > 0 ? rawWidth : 4;
+        const margin = mapWidth + 2;
+
+        const points = [];
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+
+        for (const point of stroke.points) {
+            if (!Array.isArray(point) || point.length < 2) continue;
+
+            const x = Number(point[0]);
+            const y = Number(point[1]);
+            if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+
+            points.push([x, y]);
+            if (x < minX) minX = x;
+            if (y < minY) minY = y;
+            if (x > maxX) maxX = x;
+            if (y > maxY) maxY = y;
+        }
+
+        if (points.length === 0) continue;
+
+        // Игроки не тратят время на штрихи вне камеры
+        if (
+            maxX < viewport.x - margin ||
+            minX > viewport.x + viewport.w + margin ||
+            maxY < viewport.y - margin ||
+            minY > viewport.y + viewport.h + margin
+        ) {
+            continue;
+        }
+
+        const screenPoints = points.map(([x, y]) =>
+            mapToScreen(x, y, viewport, width, height)
+        );
+        const screenWidth = Math.max(1, mapWidth * scale);
+
+        ctx.save();
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.lineWidth = screenWidth;
+
+        // Некорректный цвет не должен ломать отрисовку
+        ctx.strokeStyle = "#ff4d4f";
+        ctx.fillStyle = "#ff4d4f";
+        if (
+            typeof stroke.color === "string" &&
+            stroke.color.trim()
+        ) {
+            ctx.strokeStyle = stroke.color;
+            ctx.fillStyle = stroke.color;
+        }
+
+        if (screenPoints.length === 1) {
+            const point = screenPoints[0];
+            ctx.beginPath();
+            ctx.arc(
+                point.x,
+                point.y,
+                screenWidth / 2,
+                0,
+                Math.PI * 2
+            );
+            ctx.fill();
+        } else {
+            ctx.beginPath();
+            ctx.moveTo(screenPoints[0].x, screenPoints[0].y);
+
+            for (let i = 1; i < screenPoints.length - 1; i += 1) {
+                const current = screenPoints[i];
+                const next = screenPoints[i + 1];
+                const midX = (current.x + next.x) / 2;
+                const midY = (current.y + next.y) / 2;
+                ctx.quadraticCurveTo(
+                    current.x,
+                    current.y,
+                    midX,
+                    midY
+                );
+            }
+
+            const last = screenPoints[screenPoints.length - 1];
+            ctx.lineTo(last.x, last.y);
+            ctx.stroke();
+        }
+
+        ctx.restore();
+    }
+}
+
+function drawPings(ctx, pings, grid, viewport, width, height) {
+    if (!Array.isArray(pings) || pings.length === 0) return;
+
+    const now = Date.now();
+    const image = getCachedImage(POINTER_ICON_URL);
+    const cellScreen = grid.size * (width / viewport.w);
+    const margin = Math.max(140, cellScreen * 4);
+
+    for (const ping of pings) {
+        if (!ping) continue;
+
+        const x = Number(ping.x);
+        const y = Number(ping.y);
+        const t = Number(ping.t);
+        if (
+            !Number.isFinite(x) ||
+            !Number.isFinite(y) ||
+            !Number.isFinite(t)
+        ) {
+            continue;
+        }
+
+        const age = now - t;
+        if (age < 0 || age >= PING_STATE_MS) continue;
+
+        const point = mapToScreen(
+            x,
+            y,
+            viewport,
+            width,
+            height
+        );
+
+        if (
+            point.x < -margin ||
+            point.y < -margin ||
+            point.x > width + margin ||
+            point.y > height + margin
+        ) {
+            continue;
+        }
+
+        drawPing(ctx, point, age, width, height, image, cellScreen);
+    }
+}
+
+// Общая отрисовка руки и палки: используется и для пинга, и для указки
+function drawPointerAssembly(
+    ctx,
+    tipX,
+    tipY,
+    scale,
+    alpha,
+    width,
+    height,
+    image,
+    cellScreen,
+    ringAge
+) {
+    if (alpha <= 0) return;
+
+    const handHeight = Math.max(90, cellScreen * 1.5);
+    const imageWidth = image
+        ? image.naturalWidth || image.width
+        : 267;
+    const imageHeight = image
+        ? image.naturalHeight || image.height
+        : 292;
+    const aspect =
+        imageHeight > 0 ? imageWidth / imageHeight : 267 / 292;
+    const handWidth = handHeight * aspect;
+
+    // Кольцо вокруг кончика пальца
+    if (
+        ringAge != null &&
+        ringAge >= 0 &&
+        ringAge < PING_RING_MS
+    ) {
+        const ringT = ringAge / PING_RING_MS;
+        const maxRadius = Math.max(28, cellScreen * 1.2);
+        const radius = 8 + maxRadius * ringT;
+
+        ctx.save();
+        ctx.globalAlpha = (1 - ringT) * 0.7;
+        ctx.strokeStyle = "#f2f2f2";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(tipX, tipY, radius, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+    }
+
+    const angle = (POINTER_ANGLE_DEG * Math.PI) / 180;
+    const dirX = Math.cos(angle);
+    const dirY = Math.sin(angle);
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(tipX, tipY);
+    ctx.scale(scale, scale);
+
+    const wristX =
+        (POINTER_WRIST.x - POINTER_HOTSPOT.x) * handWidth;
+    const wristY =
+        (POINTER_WRIST.y - POINTER_HOTSPOT.y) * handHeight;
+    const stickLength =
+        Math.hypot(width, height) * 2 + handHeight;
+    const stickWidth = Math.max(2, cellScreen * 0.35);
+
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+
+    // Палка под рукой
+    ctx.beginPath();
+    ctx.moveTo(wristX, wristY);
+    ctx.lineTo(
+        wristX + dirX * stickLength,
+        wristY + dirY * stickLength
+    );
+
+    ctx.shadowColor = "rgba(0, 0, 0, 0.5)";
+    ctx.shadowBlur = 8;
+    ctx.shadowOffsetY = 2;
+
+    ctx.strokeStyle = "rgba(136, 136, 136, 0.5)";
+    ctx.lineWidth = stickWidth + 3;
+    ctx.stroke();
+
+    ctx.strokeStyle = "#1a1a1a";
+    ctx.lineWidth = stickWidth;
+    ctx.stroke();
+
+    // Мягкая тень под белой рукой
+    ctx.shadowColor = "rgba(0, 0, 0, 0.55)";
+    ctx.shadowBlur = 6;
+    ctx.shadowOffsetY = 3;
+
+    const handX = -POINTER_HOTSPOT.x * handWidth;
+    const handY = -POINTER_HOTSPOT.y * handHeight;
+
+    if (image) {
+        ctx.drawImage(
+            image,
+            handX,
+            handY,
+            handWidth,
+            handHeight
+        );
+    } else {
+        // Запасной вариант: белый кружок вместо руки
+        ctx.beginPath();
+        ctx.arc(
+            0,
+            0,
+            Math.max(10, handHeight * 0.14),
+            0,
+            Math.PI * 2
+        );
+        ctx.fillStyle = "#ffffff";
+        ctx.strokeStyle = "rgba(0, 0, 0, 0.75)";
+        ctx.lineWidth = 2;
+        ctx.fill();
+        ctx.stroke();
+    }
+
+    ctx.restore();
+}
+
+function drawPing(ctx, point, age, width, height, image, cellScreen) {
+    let scale = 1;
+    if (age < 160) {
+        scale = 0.6 + (1.1 - 0.6) * (age / 160);
+    } else if (age < PING_POKE_MS) {
+        scale =
+            1.1 -
+            0.1 * ((age - 160) / (PING_POKE_MS - 160));
+    }
+
+    const angle = (POINTER_ANGLE_DEG * Math.PI) / 180;
+    const dirX = Math.cos(angle);
+    const dirY = Math.sin(angle);
+
+    const sway =
+        age < PING_POKE_MS
+            ? 0
+            : Math.sin(
+                  ((age - PING_POKE_MS) / PING_SWAY_PERIOD_MS) *
+                      Math.PI *
+                      2
+              ) * 5;
+
+    let alpha = 1;
+    if (age > PING_FADE_START_MS) {
+        alpha = Math.max(
+            0,
+            1 -
+                (age - PING_FADE_START_MS) / PING_FADE_MS
+        );
+    }
+    if (alpha <= 0) return;
+
+    const tipX = point.x + dirX * sway;
+    const tipY = point.y + dirY * sway;
+    const ringAge = age < PING_RING_MS ? age : null;
+
+    drawPointerAssembly(
+        ctx,
+        tipX,
+        tipY,
+        scale,
+        alpha,
+        width,
+        height,
+        image,
+        cellScreen,
+        ringAge
+    );
+}
+
+function hasActivePointerPulse(pointer) {
+    if (!pointer || pointer.visible !== true) return false;
+
+    const pulseT = Number(pointer.pulseT);
+    if (!Number.isFinite(pulseT) || pulseT <= 0) return false;
+
+    const age = Date.now() - pulseT;
+    return age >= 0 && age < PING_RING_MS;
+}
+
+// Указка-курсор: рука постоянно стоит в точке мастера
+function drawPointerCursor(
+    ctx,
+    pointer,
+    grid,
+    viewport,
+    width,
+    height
+) {
+    if (!pointer || pointer.visible !== true) return;
+
+    const x = Number(pointer.x);
+    const y = Number(pointer.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+
+    const point = mapToScreen(x, y, viewport, width, height);
+    const cellScreen = grid.size * (width / viewport.w);
+    const margin = Math.max(140, cellScreen * 4);
+
+    if (
+        point.x < -margin ||
+        point.y < -margin ||
+        point.x > width + margin ||
+        point.y > height + margin
+    ) {
+        return;
+    }
+
+    const image = getCachedImage(POINTER_ICON_URL);
+    const pulseT = Number(pointer.pulseT);
+    const pulseAge =
+        Number.isFinite(pulseT) && pulseT > 0
+            ? Date.now() - pulseT
+            : Infinity;
+
+    let scale = 1;
+    if (pulseAge >= 0 && pulseAge < 160) {
+        scale = 0.6 + (1.1 - 0.6) * (pulseAge / 160);
+    } else if (pulseAge >= 0 && pulseAge < PING_POKE_MS) {
+        scale =
+            1.1 -
+            0.1 * ((pulseAge - 160) / (PING_POKE_MS - 160));
+    }
+
+    const ringAge =
+        pulseAge >= 0 && pulseAge < PING_RING_MS
+            ? pulseAge
+            : null;
+
+    drawPointerAssembly(
+        ctx,
+        point.x,
+        point.y,
+        scale,
+        1,
+        width,
+        height,
+        image,
+        cellScreen,
+        ringAge
+    );
+}
+
 function drawTokenSpeedLabel(
     ctx,
     token,
@@ -727,6 +1394,11 @@ export class MapView {
         this.viewport = null; // используется только в роли master
         this.selectedTokenId = null;
         this.wallPreview = null;
+        this.fogRectPreview = null;
+        this.drawings = [];
+        this.pings = [];
+        this.pointer = null;
+        this.drawingExpiryTimer = null;
         // В диалоговом фоне токены не нужны — только карта и сетка
         this.showTokens = options.showTokens !== false;
 
@@ -796,6 +1468,62 @@ export class MapView {
         this.requestRender();
     }
 
+    setFogRectPreview(rect) {
+        this.fogRectPreview = rect || null;
+        this.requestRender();
+    }
+
+    setDrawings(drawings) {
+        this.drawings = Array.isArray(drawings) ? drawings : [];
+        this.scheduleDrawingExpiry();
+        this.requestRender();
+    }
+
+    setPings(pings) {
+        this.pings = Array.isArray(pings) ? pings : [];
+        this.requestRender();
+    }
+
+    setPointer(pointer) {
+        this.pointer =
+            pointer && typeof pointer === "object" ? pointer : null;
+        this.requestRender();
+    }
+
+    // Перерисовываемся ровно тогда, когда истекает ближайший штрих с ttl.
+    scheduleDrawingExpiry() {
+        if (this.drawingExpiryTimer !== null) {
+            window.clearTimeout(this.drawingExpiryTimer);
+            this.drawingExpiryTimer = null;
+        }
+
+        const now = Date.now();
+        let nextExpiry = null;
+
+        for (const stroke of this.drawings) {
+            if (!stroke || stroke.ttl == null) continue;
+
+            const ttl = Number(stroke.ttl);
+            const t = Number(stroke.t);
+            if (!Number.isFinite(ttl) || ttl <= 0) continue;
+            if (!Number.isFinite(t)) continue;
+
+            const expiresAt = t + ttl + 20;
+            if (expiresAt <= now) continue;
+            if (nextExpiry === null || expiresAt < nextExpiry) {
+                nextExpiry = expiresAt;
+            }
+        }
+
+        if (nextExpiry === null) return;
+
+        this.drawingExpiryTimer = window.setTimeout(() => {
+            this.drawingExpiryTimer = null;
+            this.requestRender();
+            this.scheduleDrawingExpiry();
+        }, Math.max(0, nextExpiry - now));
+    }
+
     requestRender() {
         if (this.frameId !== null) return;
         this.frameId = window.requestAnimationFrame(() => {
@@ -805,6 +1533,9 @@ export class MapView {
     }
 
     ensureAssets() {
+        // Картинка руки для пинга не зависит от кампании
+        loadImage(POINTER_ICON_URL).then(() => this.requestRender());
+
         if (!this.scene || !this.campaignId) return;
 
         const mapUrl = assetUrl(this.campaignId, this.scene.map);
@@ -855,6 +1586,36 @@ export class MapView {
             : [];
         const tokens = getTokens(this.scene);
 
+        const fog = normalizeFog(this.scene.fog);
+        const fogEnabled = fog.enabled === true;
+        const gridCells = getGridCellCount(
+            mapImage
+                ? mapImage.naturalWidth || mapImage.width
+                : 0,
+            mapImage
+                ? mapImage.naturalHeight || mapImage.height
+                : 0,
+            grid
+        );
+
+        // Токен, центр которого закрыт туманом, игрокам не рисуется:
+        // ни сам токен, ни его радиус хода.
+        const isFoggedToken = (token) => {
+            if (this.role !== "players" || !fogEnabled) return false;
+
+            const tokenX = Number(token && token.x);
+            const tokenY = Number(token && token.y);
+            if (!Number.isFinite(tokenX) || !Number.isFinite(tokenY)) {
+                return false;
+            }
+
+            return !isRevealed(
+                fog,
+                Math.floor(tokenX),
+                Math.floor(tokenY)
+            );
+        };
+
         // Радиус хода: у мастера — у выбранного токена; у игроков —
         // у выбранного мастером токена (если showRange), либо у всех
         // видимых токенов с showRange, когда никто не выбран
@@ -884,7 +1645,8 @@ export class MapView {
                             token &&
                             token.id === this.selectedTokenId &&
                             token.visible !== false &&
-                            token.showRange === true
+                            token.showRange === true &&
+                            !isFoggedToken(token)
                     );
                     if (focused) {
                         drawReachableCells(
@@ -901,7 +1663,8 @@ export class MapView {
                     for (const token of tokens) {
                         if (
                             token.visible === false ||
-                            token.showRange !== true
+                            token.showRange !== true ||
+                            isFoggedToken(token)
                         ) {
                             continue;
                         }
@@ -924,10 +1687,12 @@ export class MapView {
         }
 
         if (this.showTokens) {
-            // Токены: у игроков скрытые не рисуются;
+            // Токены: у игроков скрытые и закрытые туманом не рисуются;
             // выбранный рисуется последним
             const visibleTokens = tokens.filter(
-                (token) => this.role !== "players" || token.visible !== false
+                (token) =>
+                    this.role !== "players" ||
+                    (token.visible !== false && !isFoggedToken(token))
             );
             const ordered = visibleTokens
                 .filter((token) => token.id !== this.selectedTokenId)
@@ -953,6 +1718,57 @@ export class MapView {
                     this.role,
                     token.id === this.selectedTokenId
                 );
+            }
+        }
+
+        // Туман рисуется после токенов и радиуса, но до служебных
+        // элементов мастера. У игроков он непрозрачный, у мастера — 55%.
+        // В фоне диалога и боя (showTokens=false) туман не рисуем.
+        if (this.showTokens && fogEnabled) {
+            drawFog(
+                ctx,
+                fog,
+                grid,
+                viewport,
+                width,
+                height,
+                this.role,
+                gridCells
+            );
+        }
+
+        // Рисунки и пинги лежат поверх тумана
+        if (this.showTokens) {
+            drawDrawings(
+                ctx,
+                this.drawings,
+                grid,
+                viewport,
+                width,
+                height
+            );
+            drawPings(
+                ctx,
+                this.pings,
+                grid,
+                viewport,
+                width,
+                height
+            );
+            drawPointerCursor(
+                ctx,
+                this.pointer,
+                grid,
+                viewport,
+                width,
+                height
+            );
+
+            if (hasActivePings(this.pings)) {
+                this.requestRender();
+            }
+            if (hasActivePointerPulse(this.pointer)) {
+                this.requestRender();
             }
         }
 
@@ -982,6 +1798,17 @@ export class MapView {
                 );
             }
 
+            if (this.fogRectPreview) {
+                drawFogRectPreview(
+                    ctx,
+                    this.fogRectPreview,
+                    grid,
+                    viewport,
+                    width,
+                    height
+                );
+            }
+
             const camera = cameraFromScene(this.scene, mapImage);
             drawCameraFrame(ctx, camera, viewport, width, height);
         }
@@ -992,6 +1819,10 @@ export class MapView {
         if (this.frameId !== null) {
             window.cancelAnimationFrame(this.frameId);
             this.frameId = null;
+        }
+        if (this.drawingExpiryTimer !== null) {
+            window.clearTimeout(this.drawingExpiryTimer);
+            this.drawingExpiryTimer = null;
         }
     }
 }

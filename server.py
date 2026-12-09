@@ -817,6 +817,7 @@ def create_scene(campaign_id: str, payload: NamePayload) -> dict[str, str]:
         "grid": {"size": 70},
         "tokens": [],
         "walls": [],
+        "fog": {"enabled": False, "revealed": {}},
     }
     atomic_write_json(scene_path(campaign_dir, new_scene_id), new_scene)
 

@@ -161,7 +161,14 @@
                                             data-map-tool="walls">Стены</button>
                                     <button class="map-tool-btn" type="button"
                                             data-map-tool="erase">Ластик</button>
+                                    <button class="map-tool-btn" type="button"
+                                            data-map-tool="fog">Туман</button>
+                                    <button class="map-tool-btn" type="button"
+                                            data-map-tool="draw">Рисование</button>
+                                    <button class="map-tool-btn" type="button"
+                                            data-map-tool="ping">Пинг</button>
                                 </div>
+
                             </div>
 
                             <!-- Редактор боя в предпросмотре -->
@@ -352,6 +359,153 @@
                                 <input id="scene-show-walls" type="checkbox">
                                 <span>показывать стены игрокам</span>
                             </label>
+                        </section>
+
+                        <section id="fog-tools" class="editor-section fog-tools" hidden>
+                            <div class="editor-title">Туман</div>
+
+                            <div class="fog-row">
+                                <span class="fog-label">режим</span>
+                                <button class="fog-btn active" type="button"
+                                        data-fog-mode="reveal"
+                                        aria-pressed="true">открыть</button>
+                                <button class="fog-btn" type="button"
+                                        data-fog-mode="hide"
+                                        aria-pressed="false">закрыть</button>
+                            </div>
+
+                            <div class="fog-row">
+                                <span class="fog-label">форма</span>
+                                <button class="fog-btn active" type="button"
+                                        data-fog-shape="brush"
+                                        aria-pressed="true">кисть</button>
+                                <button class="fog-btn" type="button"
+                                        data-fog-shape="rect"
+                                        aria-pressed="false">прямоугольник</button>
+                            </div>
+
+                            <div id="fog-brush-row" class="fog-row">
+                                <span class="fog-label">кисть</span>
+                                <button class="fog-btn active" type="button"
+                                        data-fog-brush="1"
+                                        aria-pressed="true">1</button>
+                                <button class="fog-btn" type="button"
+                                        data-fog-brush="2"
+                                        aria-pressed="false">2</button>
+                                <button class="fog-btn" type="button"
+                                        data-fog-brush="3"
+                                        aria-pressed="false">3</button>
+                            </div>
+
+                            <div class="fog-row">
+                                <button id="fog-open-all" type="button"
+                                        class="fog-btn">открыть всё</button>
+                                <button id="fog-hide-all" type="button"
+                                        class="fog-btn">закрыть всё</button>
+                            </div>
+
+                            <div class="fog-row">
+                                <span class="fog-label">вокруг, клеток</span>
+                                <input id="fog-radius" class="fog-radius"
+                                       type="number" min="0" max="99"
+                                       step="1" value="3"
+                                       title="Радиус в клетках">
+                                <button id="fog-around-token" type="button"
+                                        class="fog-btn" disabled>открыть вокруг</button>
+                            </div>
+
+                            <label class="fog-enabled-field">
+                                <input id="fog-enabled" type="checkbox">
+                                <span>туман включён</span>
+                            </label>
+
+                            <div class="fog-hint">
+                                Ctrl+Z — отменить действие тумана
+                            </div>
+                        </section>
+
+                        <section id="draw-tools" class="editor-section draw-tools" hidden>
+                            <div class="editor-title">Рисование</div>
+
+                            <div class="draw-colors" role="group" aria-label="Цвет">
+                                <button type="button" class="draw-color active"
+                                        data-draw-color="#ff4d4f"
+                                        style="--swatch:#ff4d4f"
+                                        title="красный" aria-pressed="true"></button>
+                                <button type="button" class="draw-color"
+                                        data-draw-color="#ffd34d"
+                                        style="--swatch:#ffd34d"
+                                        title="жёлтый" aria-pressed="false"></button>
+                                <button type="button" class="draw-color"
+                                        data-draw-color="#ffffff"
+                                        style="--swatch:#ffffff"
+                                        title="белый" aria-pressed="false"></button>
+                                <button type="button" class="draw-color"
+                                        data-draw-color="#4ade80"
+                                        style="--swatch:#4ade80"
+                                        title="зелёный" aria-pressed="false"></button>
+                                <button type="button" class="draw-color"
+                                        data-draw-color="#38bdf8"
+                                        style="--swatch:#38bdf8"
+                                        title="голубой" aria-pressed="false"></button>
+                                <button type="button" class="draw-color"
+                                        data-draw-color="#ff9f43"
+                                        style="--swatch:#ff9f43"
+                                        title="оранжевый" aria-pressed="false"></button>
+                            </div>
+
+                            <div class="fog-row">
+                                <span class="fog-label">толщина</span>
+                                <button type="button" class="fog-btn"
+                                        data-draw-width="4"
+                                        title="4 пикселя карты"
+                                        aria-pressed="false">тонкая</button>
+                                <button type="button" class="fog-btn active"
+                                        data-draw-width="10"
+                                        title="10 пикселей карты"
+                                        aria-pressed="true">средняя</button>
+                                <button type="button" class="fog-btn"
+                                        data-draw-width="18"
+                                        title="18 пикселей карты"
+                                        aria-pressed="false">толстая</button>
+                            </div>
+
+                            <div class="draw-ttl-row">
+                                <label class="editor-check">
+                                    <input id="draw-ttl-enabled" type="checkbox" checked>
+                                    <span>исчезает через</span>
+                                </label>
+                                <input id="draw-ttl-seconds" class="draw-seconds"
+                                       type="number" min="1" max="600" step="1" value="8">
+                                <span class="fog-label">с</span>
+                            </div>
+
+                            <button id="draw-clear-btn" type="button"
+                                    class="editor-btn" disabled>очистить всё</button>
+
+                            <div class="fog-hint">
+                                Ctrl+Z — отменить последний штрих
+                            </div>
+                        </section>
+
+                        <section id="ping-tools" class="editor-section" hidden>
+                            <div class="editor-title">Пинг</div>
+
+                            <div class="fog-row">
+                                <span class="fog-label">режим</span>
+                                <button type="button" class="fog-btn active"
+                                        data-ping-mode="cursor"
+                                        aria-pressed="true">указка</button>
+                                <button type="button" class="fog-btn"
+                                        data-ping-mode="click"
+                                        aria-pressed="false">по клику</button>
+                            </div>
+
+                            <div class="fog-hint">
+                                «Указка»: рука следует за мышью, клик — тычок.
+                                «По клику»: каждый клик оставляет пинг.
+                                Alt+клик создаёт пинг при любом инструменте.
+                            </div>
                         </section>
 
                         <section class="editor-section">

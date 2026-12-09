@@ -77,9 +77,69 @@ function ensureMapView() {
     return mapView;
 }
 
+const PING_MAX_AGE_MS = 4000;
+const seenPingIds = new Set();
+const animatedPingIds = new Set();
+let pingInitialStateDone = false;
+
+// Игрок показывает только новые пинги. Пинги, уже лежавшие в первом
+// полученном состоянии (например, после перезагрузки страницы),
+// помечаются просмотренными и не воспроизводятся.
+function pingsForMap(state) {
+    const list =
+        state && Array.isArray(state.pings) ? state.pings : [];
+    const now = Date.now();
+
+    const active = list.filter((ping) => {
+        if (!ping || typeof ping.id !== "string") return false;
+        const t = Number(ping.t);
+        const age = now - t;
+        return Number.isFinite(t) && age >= 0 && age < PING_MAX_AGE_MS;
+    });
+
+    if (!pingInitialStateDone) {
+        pingInitialStateDone = true;
+        for (const ping of active) {
+            seenPingIds.add(ping.id);
+        }
+        return [];
+    }
+
+    const activeIds = new Set(active.map((ping) => ping.id));
+
+    for (const id of [...animatedPingIds]) {
+        if (!activeIds.has(id)) {
+            animatedPingIds.delete(id);
+        }
+    }
+
+    const result = [];
+
+    for (const ping of active) {
+        if (!seenPingIds.has(ping.id)) {
+            seenPingIds.add(ping.id);
+            animatedPingIds.add(ping.id);
+        }
+        if (animatedPingIds.has(ping.id)) {
+            result.push(ping);
+        }
+    }
+
+    return result;
+}
+
 function renderMap(state) {
     // Игроки видят только область камеры сцены (без служебных рамок мастера)
     const view = ensureMapView();
+    view.setDrawings(
+        state && Array.isArray(state.drawings)
+            ? state.drawings
+            : []
+    );
+    view.setPings(pingsForMap(state));
+    view.setPointer(
+        state && state.pointer ? state.pointer : null
+    );
     // Фокус мастера: если токен выбран, показываем радиус только его
     view.setSelectedTokenId(
         state && typeof state.focusTokenId === "string"

@@ -11,6 +11,14 @@ import {
     removeWallEdge,
 } from "./movement.js";
 import {
+    getGridCellCount,
+    hideAll,
+    hideCells,
+    normalizeFog,
+    revealAll,
+    revealCells,
+} from "./fog.js";
+import {
     MapView,
     assetUrl,
     loadImage,
@@ -62,6 +70,15 @@ let previewState = {
     // Токен, выбранный мастером: игроки показывают его радиус,
     // если для токена включён показ радиуса. В файл сцены не пишется.
     focusTokenId: null,
+    // Рисунки, пинги и указка живут только в состоянии, не в файле сцены
+    drawings: [],
+    pings: [],
+    pointer: {
+        x: null,
+        y: null,
+        visible: false,
+        pulseT: 0,
+    },
 };
 
 // Эфир — то, что реально на экране игроков.
@@ -74,6 +91,14 @@ let programState = {
     dialogue: null,
     battle: null,
     focusTokenId: null,
+    drawings: [],
+    pings: [],
+    pointer: {
+        x: null,
+        y: null,
+        visible: false,
+        pulseT: 0,
+    },
     music: createDefaultMusicState(),
 };
 
@@ -81,6 +106,12 @@ let programState = {
 // Нужно, чтобы после переподключения отправить актуальный programState,
 // но не затирать состояние сервера при простой перезагрузке страницы.
 let programTakenOver = false;
+
+// Живой туман: отправляем не чаще 20 раз в секунду. Между отправками
+// храним только последнее состояние в programState.
+const FOG_SEND_INTERVAL_MS = 50;
+let fogSendTimer = null;
+let lastFogSendAt = 0;
 
 // «Сразу на стол» по умолчанию выключен
 let autoLive = localStorage.getItem(STORAGE_AUTO_LIVE) === "1";
@@ -124,12 +155,44 @@ let pendingMusicState = null;
 // Перетаскивание на canvas
 let dragState = null;
 
-// Инструмент карты: tokens | walls | erase
+// Инструмент карты: tokens | walls | erase | fog
 let mapTool = "tokens";
 
 // История действий редактора стен (храним массивы стен до действия)
 const wallUndoStack = [];
 const WALL_UNDO_LIMIT = 50;
+
+// Инструмент «Туман»: режим, форма, размер кисти и история действий
+let fogMode = "reveal"; // reveal | hide
+let fogShape = "brush"; // brush | rect
+let fogBrushSize = 1;
+const fogUndoStack = [];
+const FOG_UNDO_LIMIT = 50;
+
+// Рисование и пинги
+const DRAW_UNDO_LIMIT = 30;
+const DRAW_POINT_MIN_DISTANCE = 3; // пикселей карты между точками
+const MAX_DRAWINGS = 200;
+const MAX_DRAWING_POINTS = 20000;
+const PING_MAX_AGE_MS = 4000;
+const OVERLAY_SEND_INTERVAL_MS = 50;
+const OVERLAY_CLEANUP_MS = 250;
+
+let drawColor = "#ff4d4f";
+let drawWidth = 10;
+let drawTtlEnabled = true;
+let drawTtlSeconds = 8;
+const drawingUndoStack = [];
+let overlaySendTimer = null;
+let lastOverlaySendAt = 0;
+
+// Пинг: "cursor" — указка всегда следует за мышью,
+// "click" — прежний режим, пинг по клику
+let pingMode = "cursor";
+const POINTER_SEND_INTERVAL_MS = 33;
+let pointerSendTimer = null;
+let lastPointerSendAt = 0;
+let lastPointerMap = null;
 
 // Автосохранение сцены
 let saveTimer = null;
@@ -178,6 +241,44 @@ const sceneShowWallsInput = document.getElementById(
 );
 const gridDiagonalsSelect = document.getElementById("grid-diagonals");
 const tokenRangeBtn = document.getElementById("token-range-btn");
+
+// Инструмент «Туман»
+const fogToolsEl = document.getElementById("fog-tools");
+const fogModeButtons = Array.from(
+    document.querySelectorAll("[data-fog-mode]")
+);
+const fogShapeButtons = Array.from(
+    document.querySelectorAll("[data-fog-shape]")
+);
+const fogBrushButtons = Array.from(
+    document.querySelectorAll("[data-fog-brush]")
+);
+const fogBrushRow = document.getElementById("fog-brush-row");
+const fogOpenAllBtn = document.getElementById("fog-open-all");
+const fogHideAllBtn = document.getElementById("fog-hide-all");
+const fogRadiusInput = document.getElementById("fog-radius");
+const fogAroundBtn = document.getElementById("fog-around-token");
+const fogEnabledInput = document.getElementById("fog-enabled");
+
+// Инструменты «Рисование» и «Пинг»
+const drawToolsEl = document.getElementById("draw-tools");
+const pingToolsEl = document.getElementById("ping-tools");
+const drawColorButtons = Array.from(
+    document.querySelectorAll("[data-draw-color]")
+);
+const drawWidthButtons = Array.from(
+    document.querySelectorAll("[data-draw-width]")
+);
+const drawTtlEnabledInput = document.getElementById(
+    "draw-ttl-enabled"
+);
+const drawTtlSecondsInput = document.getElementById(
+    "draw-ttl-seconds"
+);
+const drawClearBtn = document.getElementById("draw-clear-btn");
+const pingModeButtons = Array.from(
+    document.querySelectorAll("[data-ping-mode]")
+);
 
 // Диалог в предпросмотре
 const dialogueControls = document.getElementById("dialogue-controls");
@@ -265,7 +366,22 @@ new GameSocket("players", {
     onMessage(message) {
         if (message.type !== "state" || !message.state) return;
 
+        const wasLoaded = programStateLoaded;
         programState = normalizeState(message.state);
+
+        // После перезагрузки мастера указка не должна застыть на столе
+        let hideRestoredPointer = false;
+        if (!wasLoaded && programState.pointer.visible) {
+            programState = {
+                ...programState,
+                pointer: {
+                    ...programState.pointer,
+                    visible: false,
+                },
+            };
+            hideRestoredPointer = true;
+        }
+
         ensureProgramMusicState();
 
         // Музыкальные команды, сделанные до восстановления эфира,
@@ -279,6 +395,18 @@ new GameSocket("players", {
 
         applyProgramMusicState();
         programStateLoaded = true;
+
+        // При первой загрузке подтягиваем рисунки и пинги текущего
+        // эфира в предпросмотр, если открыта та же сцена
+        if (!wasLoaded) {
+            syncPreviewOverlaysFromProgram();
+        }
+
+        if (hideRestoredPointer) {
+            programTakenOver = true;
+            socket.sendState(programState);
+        }
+
         updateProgramLabel();
     },
 });
@@ -610,6 +738,13 @@ function normalizeState(state) {
             state && typeof state.focusTokenId === "string"
                 ? state.focusTokenId
                 : null,
+        drawings:
+            state && Array.isArray(state.drawings)
+                ? state.drawings
+                : [],
+        pings:
+            state && Array.isArray(state.pings) ? state.pings : [],
+        pointer: normalizePointerState(state && state.pointer),
         music: normalizeMusicState(state && state.music),
     };
 }
@@ -727,10 +862,15 @@ function commitSceneData(
     if (refreshFiles) renderFileSelects();
 
     syncGridInputs();
+    syncFogControls();
     postPreviewToCue();
 
     if (liveEdit) {
-        pushLiveSceneEdit(liveEdit, nextScene);
+        if (liveEdit.type === "fog") {
+            pushLiveFog(nextScene);
+        } else {
+            pushLiveSceneEdit(liveEdit, nextScene);
+        }
     }
 
     markSceneChanged();
@@ -798,9 +938,104 @@ function pushLiveSceneEdit(edit, previewScene) {
     socket.sendState(programState);
 }
 
+// Живое обновление только тумана: стены, showWalls и остальные
+// поля программы не затираются. Отправка троттлится.
+function pushLiveFog(previewScene) {
+    if (!isPreviewSceneOnAir() || !programState.sceneData) return;
+    if (!previewScene || typeof previewScene !== "object") return;
+
+    const nextScene = {
+        ...programState.sceneData,
+        fog: structuredClone(normalizeFog(previewScene.fog)),
+    };
+
+    programState = {
+        ...programState,
+        sceneData: nextScene,
+    };
+    programTakenOver = true;
+    scheduleLiveFogSend();
+}
+
+// Собирает состояние эфира с актуальным туманом из предпросмотра.
+// Так отложенная отправка не теряет последние движения кисти, даже
+// если за это время пришло эхо предыдущего состояния с сервера.
+function sendLiveFogState() {
+    if (!isPreviewSceneOnAir() || !programState.sceneData) return;
+    if (!previewState.sceneData) return;
+
+    const nextScene = {
+        ...programState.sceneData,
+        fog: structuredClone(
+            normalizeFog(previewState.sceneData.fog)
+        ),
+    };
+
+    programState = {
+        ...programState,
+        sceneData: nextScene,
+    };
+    lastFogSendAt = Date.now();
+    socket.sendState(programState);
+}
+
+// Не чаще одного сообщения в 50 мс. Если кисть рисует быстрее,
+// отправляется последнее накопленное состояние.
+function scheduleLiveFogSend() {
+    const now = Date.now();
+    const wait = Math.max(
+        0,
+        FOG_SEND_INTERVAL_MS - (now - lastFogSendAt)
+    );
+
+    if (wait === 0) {
+        if (fogSendTimer !== null) {
+            window.clearTimeout(fogSendTimer);
+            fogSendTimer = null;
+        }
+        sendLiveFogState();
+        return;
+    }
+
+    if (fogSendTimer !== null) return;
+
+    fogSendTimer = window.setTimeout(() => {
+        fogSendTimer = null;
+        sendLiveFogState();
+    }, wait);
+}
+
 // Копируем предпросмотр в эфир и отправляем на сервер.
 function goLive() {
+    const sceneChanged =
+        programState.campaign !== previewState.campaign ||
+        programState.scene !== previewState.scene;
+
+    // При смене сцены в эфире рисунки и пинги очищаются
+    if (sceneChanged) {
+        previewState = {
+            ...previewState,
+            drawings: [],
+            pings: [],
+        };
+        drawingUndoStack.length = 0;
+
+        if (dragState && dragState.type === "drawing") {
+            dragState = null;
+        }
+        if (overlaySendTimer !== null) {
+            window.clearTimeout(overlaySendTimer);
+            overlaySendTimer = null;
+        }
+
+        syncMasterOverlays();
+        syncDrawControls();
+        postPreviewToCue();
+    }
+
     const nextState = structuredClone(previewState);
+    nextState.drawings = pruneDrawings(nextState.drawings);
+    nextState.pings = prunePings(nextState.pings);
 
     // При выводе на стол речь всегда выключена
     if (nextState.dialogue) {
@@ -930,6 +1165,9 @@ function updateEditorVisibility() {
     previewFrame.hidden = showMapEditor || showBattleEditor;
 
     if (!showMapEditor && dragState) {
+        if (dragState.type === "drawing") {
+            finishDrawingStroke();
+        }
         dragState = null;
     }
 
@@ -945,6 +1183,8 @@ function updateEditorVisibility() {
         mapView.setViewport(masterView);
         mapView.requestRender();
     }
+
+    syncPointerForEditor();
 }
 
 function renderPreviewUi() {
@@ -1251,6 +1491,7 @@ function buildSceneData(raw, image) {
         walls,
         grid,
         tokens,
+        fog: normalizeFog(source.fog),
         camera,
     };
 }
@@ -1287,6 +1528,9 @@ async function selectCampaign(campaignId, sceneToOpen = null, options = {}) {
     closeBattleAddForm();
     resetBattleSaveState("none");
     resetWallEditorState();
+    resetFogEditorState();
+    resetDrawingEditorState();
+    resetPointerEditorState();
     fitMasterView(null);
 
     // Смена кампании сбрасывает сцену, диалог и бой предпросмотра,
@@ -1300,6 +1544,14 @@ async function selectCampaign(campaignId, sceneToOpen = null, options = {}) {
             dialogue: null,
             battle: null,
             focusTokenId: null,
+            drawings: [],
+            pings: [],
+            pointer: {
+                x: null,
+                y: null,
+                visible: false,
+                pulseT: 0,
+            },
         },
         { auto: false }
     );
@@ -1365,6 +1617,9 @@ async function openScene(sceneId, { auto = true } = {}) {
 
     await flushPendingSave();
     resetWallEditorState();
+    resetFogEditorState();
+    resetDrawingEditorState();
+    resetPointerEditorState();
 
     let raw;
     try {
@@ -1383,6 +1638,18 @@ async function openScene(sceneId, { auto = true } = {}) {
 
     const sceneData = buildSceneData(raw, image);
 
+    // Если открываем сцену, которая уже в эфире, подтягиваем её
+    // рисунки и пинги; иначе у предпросмотра свои, пока пустые.
+    const onAirSameScene =
+        programState.campaign === currentCampaignId &&
+        programState.scene === sceneId;
+    const drawings = onAirSameScene
+        ? structuredClone(pruneDrawings(programState.drawings))
+        : [];
+    const pings = onAirSameScene
+        ? structuredClone(prunePings(programState.pings))
+        : [];
+
     updatePreview(
         {
             ...previewState,
@@ -1390,6 +1657,14 @@ async function openScene(sceneId, { auto = true } = {}) {
             scene: sceneId,
             sceneData,
             focusTokenId: null,
+            drawings,
+            pings,
+            pointer: {
+                x: null,
+                y: null,
+                visible: false,
+                pulseT: 0,
+            },
         },
         { auto }
     );
@@ -2911,6 +3186,8 @@ function renderTokenList() {
 function syncEditorForm() {
     syncGridInputs();
     syncSceneWallControls();
+    syncFogControls();
+    syncDrawControls();
     renderFileSelects();
     renderTokenList();
     renderSceneMusicSelect();
@@ -2981,6 +3258,7 @@ function selectToken(tokenId) {
         );
     }
     renderTokenList();
+    syncFogControls();
     updateRangeFocus(tokenId);
 }
 
@@ -3091,8 +3369,21 @@ function syncSceneWallControls() {
 }
 
 function setMapTool(tool) {
-    if (!["tokens", "walls", "erase"].includes(tool)) return;
+    if (
+        !["tokens", "walls", "erase", "fog", "draw", "ping"].includes(
+            tool
+        )
+    ) {
+        return;
+    }
     if (mapTool === tool) return;
+
+    // Незавершённые штрихи фиксируем перед сменой инструмента
+    if (dragState && dragState.type === "fog") {
+        finishFogDrag();
+    } else if (dragState && dragState.type === "drawing") {
+        finishDrawingStroke();
+    }
 
     mapTool = tool;
 
@@ -3107,6 +3398,7 @@ function setMapTool(tool) {
 
     if (mapView) {
         mapView.setWallPreview(null);
+        mapView.setFogRectPreview(null);
         mapView.setSelectedTokenId(
             tool === "tokens" ? selectedTokenId : null
         );
@@ -3120,6 +3412,11 @@ function setMapTool(tool) {
         button.classList.toggle("active", active);
         button.setAttribute("aria-pressed", String(active));
     }
+
+    syncFogControls();
+    syncDrawControls();
+    syncPingControls();
+    syncPointerForEditor();
 }
 
 function resetWallEditorState() {
@@ -3466,6 +3763,1334 @@ function undoWallAction() {
     applyWallState(walls);
 }
 
+// ---------------------------------------------------------------------------
+// Туман войны
+// ---------------------------------------------------------------------------
+
+function getPreviewFog() {
+    return normalizeFog(
+        previewState.sceneData && previewState.sceneData.fog
+    );
+}
+
+function fogSignature(fog) {
+    return JSON.stringify(normalizeFog(fog));
+}
+
+function pushFogUndo(fog) {
+    fogUndoStack.push(
+        structuredClone(normalizeFog(fog))
+    );
+    if (fogUndoStack.length > FOG_UNDO_LIMIT) {
+        fogUndoStack.shift();
+    }
+}
+
+function getEditorGridCells() {
+    const scene = previewState.sceneData;
+    if (!scene || !currentMapImage) {
+        return { width: 0, height: 0 };
+    }
+
+    return getGridCellCount(
+        currentMapImage.naturalWidth || currentMapImage.width,
+        currentMapImage.naturalHeight || currentMapImage.height,
+        getGrid(scene)
+    );
+}
+
+// Применяет туман к предпросмотру. Живой эфир обновляет только fog.
+function applyFogState(fog, { pushUndo = false } = {}) {
+    const scene = previewState.sceneData;
+    if (!scene) return false;
+
+    const current = normalizeFog(scene.fog);
+    const next = normalizeFog(fog);
+
+    if (fogSignature(current) === fogSignature(next)) {
+        return false;
+    }
+
+    if (pushUndo) pushFogUndo(current);
+
+    const nextScene = structuredClone(scene);
+    nextScene.fog = next;
+    commitSceneData(nextScene, {
+        liveEdit: { type: "fog" },
+    });
+    return true;
+}
+
+// Синхронизирует панель тумана с текущим состоянием сцены и инструмента.
+function syncFogControls() {
+    const scene = previewState.sceneData;
+    const fog = getPreviewFog();
+    const token = getSelectedToken();
+    const hasMap = Boolean(scene && currentMapImage);
+
+    fogEnabledInput.checked = fog.enabled;
+    fogEnabledInput.disabled = !scene;
+
+    fogOpenAllBtn.disabled = !hasMap;
+    fogHideAllBtn.disabled = !hasMap;
+    fogAroundBtn.disabled = !hasMap || !token;
+
+    fogBrushRow.hidden = fogShape !== "brush";
+
+    for (const button of fogModeButtons) {
+        const active = button.dataset.fogMode === fogMode;
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-pressed", String(active));
+    }
+
+    for (const button of fogShapeButtons) {
+        const active = button.dataset.fogShape === fogShape;
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-pressed", String(active));
+    }
+
+    for (const button of fogBrushButtons) {
+        const active =
+            Number(button.dataset.fogBrush) === fogBrushSize;
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-pressed", String(active));
+    }
+
+    fogToolsEl.hidden = mapTool !== "fog";
+}
+
+function fogCellFromPoint(point) {
+    if (!previewState.sceneData || !masterView) return null;
+
+    const size = getEditorSize();
+    const mapPoint = screenToMap(
+        point.x,
+        point.y,
+        masterView,
+        size.width,
+        size.height
+    );
+    const cell = mapToCell(
+        mapPoint.x,
+        mapPoint.y,
+        getGrid(previewState.sceneData)
+    );
+
+    return {
+        x: Math.floor(cell.x),
+        y: Math.floor(cell.y),
+    };
+}
+
+function clampFogCell(cell, gridCells) {
+    if (!cell || gridCells.width <= 0 || gridCells.height <= 0) {
+        return null;
+    }
+
+    return {
+        x: Math.min(Math.max(cell.x, 0), gridCells.width - 1),
+        y: Math.min(Math.max(cell.y, 0), gridCells.height - 1),
+    };
+}
+
+function fogLineCells(start, end) {
+    const cells = [];
+
+    let x = start.x;
+    let y = start.y;
+    const targetX = end.x;
+    const targetY = end.y;
+
+    const dx = Math.abs(targetX - x);
+    const dy = -Math.abs(targetY - y);
+    const stepX = x < targetX ? 1 : -1;
+    const stepY = y < targetY ? 1 : -1;
+    let error = dx + dy;
+
+    while (true) {
+        cells.push({ x, y });
+        if (x === targetX && y === targetY) break;
+
+        const doubled = 2 * error;
+        if (doubled >= dy) {
+            error += dy;
+            x += stepX;
+        }
+        if (doubled <= dx) {
+            error += dx;
+            y += stepY;
+        }
+    }
+
+    return cells;
+}
+
+function fogBrushCells(cell, brushSize, gridCells) {
+    const brush = Math.max(
+        1,
+        Math.min(3, Math.round(Number(brushSize) || 1))
+    );
+    const offset = Math.floor((brush - 1) / 2);
+    const startX = cell.x - offset;
+    const startY = cell.y - offset;
+    const cells = [];
+
+    for (let y = 0; y < brush; y += 1) {
+        for (let x = 0; x < brush; x += 1) {
+            const cellX = startX + x;
+            const cellY = startY + y;
+
+            if (
+                cellX < 0 ||
+                cellY < 0 ||
+                cellX >= gridCells.width ||
+                cellY >= gridCells.height
+            ) {
+                continue;
+            }
+
+            cells.push({ x: cellX, y: cellY });
+        }
+    }
+
+    return cells;
+}
+
+function applyFogStrokeCells(cells) {
+    if (!dragState || dragState.type !== "fog") return;
+    if (!Array.isArray(cells) || cells.length === 0) return;
+
+    const current = dragState.currentFog;
+    const next =
+        dragState.mode === "hide"
+            ? hideCells(current, cells)
+            : revealCells(current, cells);
+
+    if (fogSignature(next) === fogSignature(current)) return;
+
+    dragState.currentFog = next;
+    dragState.changed = true;
+    applyFogState(next);
+}
+
+function startFogDrag(point, event) {
+    const scene = previewState.sceneData;
+    if (!scene || !masterView) return;
+
+    const gridCells = getEditorGridCells();
+    if (gridCells.width <= 0 || gridCells.height <= 0) return;
+
+    const cell = clampFogCell(
+        fogCellFromPoint(point),
+        gridCells
+    );
+    if (!cell) return;
+
+    const baseFog = getPreviewFog();
+
+    dragState = {
+        type: "fog",
+        pointerId: event.pointerId,
+        mode: fogMode,
+        shape: fogShape,
+        brushSize: fogBrushSize,
+        baseFog,
+        currentFog: baseFog,
+        startCell: cell,
+        endCell: cell,
+        lastCell: cell,
+        changed: false,
+    };
+
+    if (mapView) mapView.setFogRectPreview(null);
+
+    if (dragState.shape === "brush") {
+        applyFogStrokeCells(
+            fogBrushCells(cell, dragState.brushSize, gridCells)
+        );
+    } else if (mapView) {
+        mapView.setFogRectPreview({
+            x1: cell.x,
+            y1: cell.y,
+            x2: cell.x,
+            y2: cell.y,
+            mode: dragState.mode,
+        });
+    }
+
+    try {
+        editorCanvas.setPointerCapture(event.pointerId);
+    } catch {
+        // Игнорируем
+    }
+
+    event.preventDefault();
+}
+
+function updateFogDrag(point) {
+    if (!dragState || dragState.type !== "fog") return;
+
+    const gridCells = getEditorGridCells();
+    if (gridCells.width <= 0 || gridCells.height <= 0) return;
+
+    const cell = clampFogCell(
+        fogCellFromPoint(point),
+        gridCells
+    );
+    if (!cell) return;
+
+    if (dragState.shape === "rect") {
+        dragState.endCell = cell;
+        if (mapView) {
+            mapView.setFogRectPreview({
+                x1: dragState.startCell.x,
+                y1: dragState.startCell.y,
+                x2: cell.x,
+                y2: cell.y,
+                mode: dragState.mode,
+            });
+        }
+        return;
+    }
+
+    if (
+        cell.x === dragState.lastCell.x &&
+        cell.y === dragState.lastCell.y
+    ) {
+        return;
+    }
+
+    // Закрашиваем непрерывную линию между соседними событиями,
+    // иначе быстрая кисть оставляет дырки.
+    const brushCells = new Map();
+    for (const lineCell of fogLineCells(
+        dragState.lastCell,
+        cell
+    )) {
+        for (const brushCell of fogBrushCells(
+            lineCell,
+            dragState.brushSize,
+            gridCells
+        )) {
+            brushCells.set(
+                `${brushCell.x},${brushCell.y}`,
+                brushCell
+            );
+        }
+    }
+
+    dragState.lastCell = cell;
+    applyFogStrokeCells([...brushCells.values()]);
+}
+
+function finishFogDrag() {
+    if (!dragState || dragState.type !== "fog") return;
+
+    if (dragState.shape === "rect") {
+        const start = dragState.startCell;
+        const end = dragState.endCell || start;
+        const minX = Math.min(start.x, end.x);
+        const maxX = Math.max(start.x, end.x);
+        const minY = Math.min(start.y, end.y);
+        const maxY = Math.max(start.y, end.y);
+        const cells = [];
+
+        for (let y = minY; y <= maxY; y += 1) {
+            for (let x = minX; x <= maxX; x += 1) {
+                cells.push({ x, y });
+            }
+        }
+
+        const current = dragState.currentFog;
+        const next =
+            dragState.mode === "hide"
+                ? hideCells(current, cells)
+                : revealCells(current, cells);
+
+        if (fogSignature(next) !== fogSignature(current)) {
+            dragState.currentFog = next;
+            dragState.changed = true;
+            applyFogState(next);
+        }
+    }
+
+    if (dragState.changed) {
+        pushFogUndo(dragState.baseFog);
+    }
+
+    if (mapView) mapView.setFogRectPreview(null);
+}
+
+function undoFogAction() {
+    if (fogUndoStack.length === 0) return;
+    if (!previewState.sceneData) return;
+
+    const fog = fogUndoStack.pop();
+    // Галочка «туман включён» — настройка, а не действие:
+    // при отмене сохраняем её текущее значение.
+    const current = getPreviewFog();
+    if (mapView) mapView.setFogRectPreview(null);
+    applyFogState({ ...fog, enabled: current.enabled });
+}
+
+function resetFogEditorState() {
+    fogUndoStack.length = 0;
+
+    if (mapView) {
+        mapView.setFogRectPreview(null);
+    }
+
+    if (dragState && dragState.type === "fog") {
+        dragState = null;
+    }
+}
+
+function revealFogAll() {
+    const gridCells = getEditorGridCells();
+    if (gridCells.width <= 0 || gridCells.height <= 0) return;
+
+    applyFogState(
+        revealAll(
+            getPreviewFog(),
+            gridCells.width,
+            gridCells.height
+        ),
+        { pushUndo: true }
+    );
+}
+
+function hideFogAll() {
+    applyFogState(hideAll(getPreviewFog()), {
+        pushUndo: true,
+    });
+}
+
+function revealFogAroundSelectedToken() {
+    const scene = previewState.sceneData;
+    const token = getSelectedToken();
+    if (!scene || !token) return;
+
+    const gridCells = getEditorGridCells();
+    if (gridCells.width <= 0 || gridCells.height <= 0) return;
+
+    const centerX = Number(token.x);
+    const centerY = Number(token.y);
+    if (!Number.isFinite(centerX) || !Number.isFinite(centerY)) {
+        return;
+    }
+
+    const rawRadius = Number(fogRadiusInput.value);
+    const radius = Number.isFinite(rawRadius)
+        ? Math.min(99, Math.max(0, Math.round(rawRadius)))
+        : 3;
+    const cells = [];
+
+    // Круг по расстоянию между центрами клеток, без учёта стен
+    for (let y = 0; y < gridCells.height; y += 1) {
+        for (let x = 0; x < gridCells.width; x += 1) {
+            const dx = x + 0.5 - centerX;
+            const dy = y + 0.5 - centerY;
+            if (Math.hypot(dx, dy) <= radius + 1e-9) {
+                cells.push({ x, y });
+            }
+        }
+    }
+
+    if (cells.length === 0) return;
+
+    applyFogState(
+        revealCells(getPreviewFog(), cells),
+        { pushUndo: true }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Рисование и пинги
+// ---------------------------------------------------------------------------
+
+function isOverlaysLive() {
+    return Boolean(
+        previewState.mode === "map" &&
+            previewState.campaign &&
+            previewState.scene &&
+            programState.mode === "map" &&
+            programState.campaign === previewState.campaign &&
+            programState.scene === previewState.scene
+    );
+}
+
+function normalizePointerState(pointer) {
+    const source =
+        pointer && typeof pointer === "object" ? pointer : {};
+    const x = Number(source.x);
+    const y = Number(source.y);
+    const pulseT = Number(source.pulseT);
+    const hasPosition = Number.isFinite(x) && Number.isFinite(y);
+
+    return {
+        x: hasPosition ? x : null,
+        y: hasPosition ? y : null,
+        visible: Boolean(source.visible) && hasPosition,
+        pulseT: Number.isFinite(pulseT) ? pulseT : 0,
+    };
+}
+
+function makeOverlayId() {
+    if (
+        typeof crypto !== "undefined" &&
+        typeof crypto.randomUUID === "function"
+    ) {
+        return crypto.randomUUID();
+    }
+
+    // UUID v4 вручную: crypto.getRandomValues доступен и без HTTPS
+    if (
+        typeof crypto !== "undefined" &&
+        typeof crypto.getRandomValues === "function"
+    ) {
+        const bytes = new Uint8Array(16);
+        crypto.getRandomValues(bytes);
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
+        const hex = [...bytes]
+            .map((value) => value.toString(16).padStart(2, "0"))
+            .join("");
+
+        return [
+            hex.slice(0, 8),
+            hex.slice(8, 12),
+            hex.slice(12, 16),
+            hex.slice(16, 20),
+            hex.slice(20),
+        ].join("-");
+    }
+
+    return `ov-${Date.now().toString(36)}-${Math.random()
+        .toString(36)
+        .slice(2, 10)}`;
+}
+
+function syncMasterOverlays() {
+    if (!mapView) return;
+
+    mapView.setDrawings(previewState.drawings || []);
+    mapView.setPings(previewState.pings || []);
+    mapView.setPointer(previewState.pointer || null);
+}
+
+function prunePings(pings, now = Date.now()) {
+    if (!Array.isArray(pings)) return [];
+
+    return pings.filter((ping) => {
+        if (!ping || typeof ping.id !== "string") return false;
+
+        const x = Number(ping.x);
+        const y = Number(ping.y);
+        const t = Number(ping.t);
+        if (
+            !Number.isFinite(x) ||
+            !Number.isFinite(y) ||
+            !Number.isFinite(t)
+        ) {
+            return false;
+        }
+
+        return now - t < PING_MAX_AGE_MS;
+    });
+}
+
+function pruneDrawings(
+    drawings,
+    { now = Date.now(), keepId = null } = {}
+) {
+    if (!Array.isArray(drawings)) return [];
+
+    const result = [];
+
+    for (const stroke of drawings) {
+        if (!stroke || !Array.isArray(stroke.points)) continue;
+
+        if (stroke.id === keepId) {
+            result.push(stroke);
+            continue;
+        }
+
+        if (stroke.ttl != null) {
+            const ttl = Number(stroke.ttl);
+            const t = Number(stroke.t);
+            if (
+                Number.isFinite(ttl) &&
+                Number.isFinite(t) &&
+                now - t > ttl
+            ) {
+                continue;
+            }
+        }
+
+        result.push(stroke);
+    }
+
+    let totalPoints = 0;
+    for (const stroke of result) {
+        totalPoints += stroke.points.length;
+    }
+
+    // Старейшие штрихи удаляются первыми; активный штрих не трогаем
+    while (
+        result.length > MAX_DRAWINGS ||
+        totalPoints > MAX_DRAWING_POINTS
+    ) {
+        const removeIndex = result.findIndex(
+            (stroke) => stroke.id !== keepId
+        );
+        if (removeIndex === -1) break;
+
+        const [removed] = result.splice(removeIndex, 1);
+        totalPoints -= removed.points.length;
+    }
+
+    return result;
+}
+
+function getDrawingTtlMilliseconds() {
+    if (!drawTtlEnabled) return null;
+
+    const raw = Number(drawTtlSeconds);
+    const seconds = Number.isFinite(raw)
+        ? Math.min(600, Math.max(1, Math.round(raw)))
+        : 8;
+
+    return seconds * 1000;
+}
+
+function drawingMapPoint(point) {
+    if (!previewState.sceneData || !masterView) return null;
+
+    const size = getEditorSize();
+    return screenToMap(
+        point.x,
+        point.y,
+        masterView,
+        size.width,
+        size.height
+    );
+}
+
+function syncDrawControls() {
+    const drawings = Array.isArray(previewState.drawings)
+        ? previewState.drawings
+        : [];
+
+    drawToolsEl.hidden = mapTool !== "draw";
+    pingToolsEl.hidden = mapTool !== "ping";
+
+    drawTtlEnabledInput.checked = drawTtlEnabled;
+    drawTtlSecondsInput.disabled = !drawTtlEnabled;
+    drawClearBtn.disabled = drawings.length === 0;
+
+    for (const button of drawColorButtons) {
+        const active = button.dataset.drawColor === drawColor;
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-pressed", String(active));
+    }
+
+    for (const button of drawWidthButtons) {
+        const active =
+            Number(button.dataset.drawWidth) === drawWidth;
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-pressed", String(active));
+    }
+}
+
+function syncPingControls() {
+    for (const button of pingModeButtons) {
+        const active = button.dataset.pingMode === pingMode;
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-pressed", String(active));
+    }
+}
+
+function startDrawingStroke(point, event) {
+    if (!previewState.sceneData || !masterView) return;
+
+    const mapPoint = drawingMapPoint(point);
+    if (!mapPoint) return;
+
+    const stroke = {
+        id: makeOverlayId(),
+        color: drawColor,
+        width: drawWidth,
+        points: [[mapPoint.x, mapPoint.y]],
+        t: Date.now(),
+        ttl: getDrawingTtlMilliseconds(),
+    };
+
+    const drawings = pruneDrawings(
+        [...(previewState.drawings || []), stroke],
+        { keepId: stroke.id }
+    );
+
+    previewState = { ...previewState, drawings };
+    dragState = {
+        type: "drawing",
+        pointerId: event.pointerId,
+        strokeId: stroke.id,
+        lastPoint: { x: mapPoint.x, y: mapPoint.y },
+        changed: false,
+    };
+
+    syncMasterOverlays();
+    syncDrawControls();
+    scheduleLiveOverlaysSend();
+
+    try {
+        editorCanvas.setPointerCapture(event.pointerId);
+    } catch {
+        // Игнорируем
+    }
+
+    event.preventDefault();
+}
+
+function updateDrawingStroke(point) {
+    if (!dragState || dragState.type !== "drawing") return;
+
+    const mapPoint = drawingMapPoint(point);
+    if (!mapPoint) return;
+
+    const lastPoint = dragState.lastPoint;
+    if (!lastPoint) {
+        dragState.lastPoint = mapPoint;
+        return;
+    }
+
+    const distance = Math.hypot(
+        mapPoint.x - lastPoint.x,
+        mapPoint.y - lastPoint.y
+    );
+    if (distance < DRAW_POINT_MIN_DISTANCE) return;
+
+    const stroke = (previewState.drawings || []).find(
+        (item) => item && item.id === dragState.strokeId
+    );
+    if (!stroke) return;
+    if (stroke.points.length >= MAX_DRAWING_POINTS) return;
+
+    stroke.points.push([mapPoint.x, mapPoint.y]);
+    dragState.lastPoint = {
+        x: mapPoint.x,
+        y: mapPoint.y,
+    };
+    dragState.changed = true;
+
+    syncMasterOverlays();
+    scheduleLiveOverlaysSend();
+}
+
+function pointSegmentDistanceSq(px, py, ax, ay, bx, by) {
+    const dx = bx - ax;
+    const dy = by - ay;
+
+    if (dx === 0 && dy === 0) {
+        return (px - ax) ** 2 + (py - ay) ** 2;
+    }
+
+    const t = ((px - ax) * dx + (py - ay) * dy) /
+        (dx * dx + dy * dy);
+    const clamped = Math.max(0, Math.min(1, t));
+    const projX = ax + clamped * dx;
+    const projY = ay + clamped * dy;
+
+    return (px - projX) ** 2 + (py - projY) ** 2;
+}
+
+// Упрощение ломаной алгоритмом Дугласа–Пекера (без глубокой рекурсии)
+function simplifyDrawingPoints(points, epsilon = 1.2) {
+    if (!Array.isArray(points) || points.length <= 2) {
+        return Array.isArray(points) ? points.slice() : [];
+    }
+
+    const keep = new Uint8Array(points.length);
+    keep[0] = 1;
+    keep[points.length - 1] = 1;
+
+    const epsilonSq = epsilon * epsilon;
+    const stack = [[0, points.length - 1]];
+
+    while (stack.length > 0) {
+        const [start, end] = stack.pop();
+        if (end <= start + 1) continue;
+
+        const ax = Number(points[start][0]);
+        const ay = Number(points[start][1]);
+        const bx = Number(points[end][0]);
+        const by = Number(points[end][1]);
+
+        let maxDistance = -1;
+        let maxIndex = -1;
+
+        for (let i = start + 1; i < end; i += 1) {
+            const px = Number(points[i][0]);
+            const py = Number(points[i][1]);
+            if (!Number.isFinite(px) || !Number.isFinite(py)) {
+                continue;
+            }
+
+            const distance = pointSegmentDistanceSq(
+                px,
+                py,
+                ax,
+                ay,
+                bx,
+                by
+            );
+
+            if (distance > maxDistance) {
+                maxDistance = distance;
+                maxIndex = i;
+            }
+        }
+
+        if (maxIndex !== -1 && maxDistance > epsilonSq) {
+            keep[maxIndex] = 1;
+            stack.push([start, maxIndex], [maxIndex, end]);
+        }
+    }
+
+    const result = [];
+    for (let i = 0; i < points.length; i += 1) {
+        if (keep[i]) result.push(points[i]);
+    }
+
+    return result;
+}
+
+function pushDrawingUndo(strokeId) {
+    drawingUndoStack.push(strokeId);
+    if (drawingUndoStack.length > DRAW_UNDO_LIMIT) {
+        drawingUndoStack.shift();
+    }
+}
+
+function finishDrawingStroke() {
+    if (!dragState || dragState.type !== "drawing") return;
+
+    const strokeId = dragState.strokeId;
+    let stroke = (previewState.drawings || []).find(
+        (item) => item && item.id === strokeId
+    );
+
+    if (stroke && stroke.points.length > 2) {
+        stroke.points = simplifyDrawingPoints(
+            stroke.points,
+            1.2
+        );
+    }
+
+    const drawings = pruneDrawings(previewState.drawings);
+    previewState = { ...previewState, drawings };
+
+    stroke = drawings.find(
+        (item) => item && item.id === strokeId
+    );
+    if (stroke) {
+        pushDrawingUndo(strokeId);
+    }
+
+    syncMasterOverlays();
+    syncDrawControls();
+    scheduleLiveOverlaysSend();
+}
+
+function undoDrawingAction() {
+    if (drawingUndoStack.length === 0) return;
+
+    let strokeId = null;
+
+    while (drawingUndoStack.length > 0) {
+        const id = drawingUndoStack.pop();
+        if (
+            (previewState.drawings || []).some(
+                (stroke) => stroke && stroke.id === id
+            )
+        ) {
+            strokeId = id;
+            break;
+        }
+    }
+
+    if (!strokeId) return;
+
+    previewState = {
+        ...previewState,
+        drawings: (previewState.drawings || []).filter(
+            (stroke) => !stroke || stroke.id !== strokeId
+        ),
+    };
+
+    syncMasterOverlays();
+    syncDrawControls();
+    sendLiveOverlaysImmediate();
+}
+
+function clearAllDrawings() {
+    previewState = { ...previewState, drawings: [] };
+    drawingUndoStack.length = 0;
+
+    syncMasterOverlays();
+    syncDrawControls();
+    sendLiveOverlaysImmediate();
+}
+
+function sendLiveOverlaysNow() {
+    if (!isOverlaysLive()) return;
+
+    const now = Date.now();
+    const keepId =
+        dragState && dragState.type === "drawing"
+            ? dragState.strokeId
+            : null;
+    const drawings = pruneDrawings(previewState.drawings, {
+        now,
+        keepId,
+    });
+    const pings = prunePings(previewState.pings, now);
+
+    previewState = { ...previewState, drawings, pings };
+    syncMasterOverlays();
+    syncDrawControls();
+
+    programState = {
+        ...programState,
+        drawings: previewState.drawings,
+        pings: previewState.pings,
+    };
+    programTakenOver = true;
+
+    lastOverlaySendAt = Date.now();
+    socket.sendState(programState);
+}
+
+function scheduleLiveOverlaysSend() {
+    if (!isOverlaysLive()) return;
+
+    const now = Date.now();
+    const wait = Math.max(
+        0,
+        OVERLAY_SEND_INTERVAL_MS - (now - lastOverlaySendAt)
+    );
+
+    if (wait === 0) {
+        if (overlaySendTimer !== null) {
+            window.clearTimeout(overlaySendTimer);
+            overlaySendTimer = null;
+        }
+        sendLiveOverlaysNow();
+        return;
+    }
+
+    if (overlaySendTimer !== null) return;
+
+    overlaySendTimer = window.setTimeout(() => {
+        overlaySendTimer = null;
+        sendLiveOverlaysNow();
+    }, wait);
+}
+
+function sendLiveOverlaysImmediate() {
+    if (overlaySendTimer !== null) {
+        window.clearTimeout(overlaySendTimer);
+        overlaySendTimer = null;
+    }
+
+    if (isOverlaysLive()) {
+        sendLiveOverlaysNow();
+    }
+}
+
+function createPing(point) {
+    if (!previewState.sceneData || !masterView) return;
+
+    const mapPoint = drawingMapPoint(point);
+    if (
+        !mapPoint ||
+        !Number.isFinite(mapPoint.x) ||
+        !Number.isFinite(mapPoint.y)
+    ) {
+        return;
+    }
+
+    const ping = {
+        id: makeOverlayId(),
+        x: mapPoint.x,
+        y: mapPoint.y,
+        t: Date.now(),
+    };
+
+    const pings = prunePings([
+        ...(previewState.pings || []),
+        ping,
+    ]);
+
+    previewState = { ...previewState, pings };
+    syncMasterOverlays();
+    sendLiveOverlaysImmediate();
+}
+
+// ---------------------------------------------------------------------------
+// Указка-курсор
+// ---------------------------------------------------------------------------
+
+function isPointerSceneLive() {
+    return Boolean(
+        previewState.campaign &&
+            previewState.scene &&
+            programState.mode === "map" &&
+            programState.campaign === previewState.campaign &&
+            programState.scene === previewState.scene
+    );
+}
+
+function sendLivePointerNow() {
+    if (!isPointerSceneLive()) return;
+
+    if (pointerSendTimer !== null) {
+        window.clearTimeout(pointerSendTimer);
+        pointerSendTimer = null;
+    }
+
+    programState = {
+        ...programState,
+        pointer: previewState.pointer,
+    };
+    programTakenOver = true;
+    lastPointerSendAt = Date.now();
+    socket.sendState(programState);
+}
+
+function scheduleLivePointerSend() {
+    if (!isPointerSceneLive()) return;
+
+    const now = Date.now();
+    const wait = Math.max(
+        0,
+        POINTER_SEND_INTERVAL_MS - (now - lastPointerSendAt)
+    );
+
+    if (wait === 0) {
+        sendLivePointerNow();
+        return;
+    }
+
+    if (pointerSendTimer !== null) return;
+
+    pointerSendTimer = window.setTimeout(() => {
+        pointerSendTimer = null;
+        sendLivePointerNow();
+    }, wait);
+}
+
+function pointerDefaultMapPosition() {
+    if (previewState.sceneData) {
+        const camera = getPreviewCamera();
+        return {
+            x: camera.x + camera.w / 2,
+            y: camera.y + camera.h / 2,
+        };
+    }
+
+    if (masterView) {
+        return {
+            x: masterView.x + masterView.w / 2,
+            y: masterView.y + masterView.h / 2,
+        };
+    }
+
+    return null;
+}
+
+function getPointerMapPosition() {
+    const hasLast = Boolean(
+        lastPointerMap &&
+            Number.isFinite(lastPointerMap.x) &&
+            Number.isFinite(lastPointerMap.y)
+    );
+
+    if (masterView) {
+        const lastVisible =
+            hasLast &&
+            lastPointerMap.x >= masterView.x &&
+            lastPointerMap.x <= masterView.x + masterView.w &&
+            lastPointerMap.y >= masterView.y &&
+            lastPointerMap.y <= masterView.y + masterView.h;
+
+        if (lastVisible) {
+            return { ...lastPointerMap };
+        }
+
+        return pointerDefaultMapPosition();
+    }
+
+    return hasLast
+        ? { ...lastPointerMap }
+        : pointerDefaultMapPosition();
+}
+
+function setPreviewPointer(pointer, { immediate = true } = {}) {
+    const next = normalizePointerState(pointer);
+    previewState = { ...previewState, pointer: next };
+    syncMasterOverlays();
+
+    if (immediate) {
+        if (pointerSendTimer !== null) {
+            window.clearTimeout(pointerSendTimer);
+            pointerSendTimer = null;
+        }
+        if (isPointerSceneLive()) {
+            sendLivePointerNow();
+        }
+    } else if (isPointerSceneLive()) {
+        scheduleLivePointerSend();
+    }
+}
+
+function showCursorPointer() {
+    if (pingMode !== "cursor" || mapTool !== "ping") return;
+    if (previewState.mode !== "map" || !previewState.sceneData) return;
+
+    const current = normalizePointerState(previewState.pointer);
+    if (current.visible) return;
+
+    const position = getPointerMapPosition();
+    if (!position) return;
+
+    setPreviewPointer(
+        {
+            ...current,
+            x: position.x,
+            y: position.y,
+            visible: true,
+        },
+        { immediate: true }
+    );
+}
+
+function hideCursorPointer() {
+    const current = normalizePointerState(previewState.pointer);
+    if (!current.visible) return;
+
+    setPreviewPointer(
+        { ...current, visible: false },
+        { immediate: true }
+    );
+}
+
+function syncPointerForEditor() {
+    const shouldShow = Boolean(
+        previewState.mode === "map" &&
+            mapTool === "ping" &&
+            pingMode === "cursor" &&
+            previewState.sceneData
+    );
+
+    if (shouldShow) {
+        showCursorPointer();
+    } else {
+        hideCursorPointer();
+    }
+}
+
+function updateCursorPointer(point) {
+    if (previewState.mode !== "map" || !previewState.sceneData) return;
+
+    const mapPoint = drawingMapPoint(point);
+    if (
+        !mapPoint ||
+        !Number.isFinite(mapPoint.x) ||
+        !Number.isFinite(mapPoint.y)
+    ) {
+        return;
+    }
+
+    // Запоминаем позицию мыши на карте при любом инструменте,
+    // чтобы указка появилась там, где курсор был в последний раз
+    lastPointerMap = {
+        x: mapPoint.x,
+        y: mapPoint.y,
+    };
+
+    if (mapTool !== "ping" || pingMode !== "cursor") return;
+
+    const current = normalizePointerState(previewState.pointer);
+
+    if (
+        current.visible &&
+        current.x === mapPoint.x &&
+        current.y === mapPoint.y
+    ) {
+        return;
+    }
+
+    setPreviewPointer(
+        {
+            ...current,
+            x: mapPoint.x,
+            y: mapPoint.y,
+            visible: true,
+        },
+        { immediate: !current.visible }
+    );
+}
+
+function pulseCursorPointer(point) {
+    if (mapTool !== "ping" || pingMode !== "cursor") return;
+    if (previewState.mode !== "map" || !previewState.sceneData) return;
+
+    const mapPoint = drawingMapPoint(point);
+    if (
+        !mapPoint ||
+        !Number.isFinite(mapPoint.x) ||
+        !Number.isFinite(mapPoint.y)
+    ) {
+        return;
+    }
+
+    lastPointerMap = {
+        x: mapPoint.x,
+        y: mapPoint.y,
+    };
+
+    const current = normalizePointerState(previewState.pointer);
+
+    setPreviewPointer(
+        {
+            ...current,
+            x: mapPoint.x,
+            y: mapPoint.y,
+            visible: true,
+            pulseT: Date.now(),
+        },
+        { immediate: true }
+    );
+}
+
+function cleanupOverlays() {
+    const now = Date.now();
+    const keepId =
+        dragState && dragState.type === "drawing"
+            ? dragState.strokeId
+            : null;
+
+    const nextDrawings = pruneDrawings(previewState.drawings, {
+        now,
+        keepId,
+    });
+    const nextPings = prunePings(previewState.pings, now);
+
+    const previousDrawings = previewState.drawings || [];
+    const previousPings = previewState.pings || [];
+    const previewChanged =
+        nextDrawings.length !== previousDrawings.length ||
+        nextPings.length !== previousPings.length;
+
+    if (previewChanged) {
+        previewState = {
+            ...previewState,
+            drawings: nextDrawings,
+            pings: nextPings,
+        };
+        syncMasterOverlays();
+        syncDrawControls();
+    }
+
+    if (isOverlaysLive()) {
+        if (previewChanged) {
+            // Чистим и эфирное состояние от просроченных элементов
+            sendLiveOverlaysNow();
+        } else if (
+            programState.drawings !== previewState.drawings ||
+            programState.pings !== previewState.pings
+        ) {
+            programState = {
+                ...programState,
+                drawings: previewState.drawings,
+                pings: previewState.pings,
+            };
+        }
+    } else {
+        // Эфир показывает другую сцену/режим — чистим его локально,
+        // не трогая отображение на столе
+        const programDrawings = pruneDrawings(
+            programState.drawings,
+            { now }
+        );
+        const programPings = prunePings(
+            programState.pings,
+            now
+        );
+        if (
+            programDrawings.length !==
+                (programState.drawings || []).length ||
+            programPings.length !==
+                (programState.pings || []).length
+        ) {
+            programState = {
+                ...programState,
+                drawings: programDrawings,
+                pings: programPings,
+            };
+        }
+    }
+}
+
+function resetDrawingEditorState() {
+    drawingUndoStack.length = 0;
+
+    if (overlaySendTimer !== null) {
+        window.clearTimeout(overlaySendTimer);
+        overlaySendTimer = null;
+    }
+
+    if (dragState && dragState.type === "drawing") {
+        dragState = null;
+    }
+}
+
+function resetPointerEditorState() {
+    hideCursorPointer();
+
+    if (pointerSendTimer !== null) {
+        window.clearTimeout(pointerSendTimer);
+        pointerSendTimer = null;
+    }
+
+    lastPointerMap = null;
+}
+
+function syncPreviewOverlaysFromProgram() {
+    if (!previewState.sceneData) return;
+    if (
+        programState.campaign !== previewState.campaign ||
+        programState.scene !== previewState.scene
+    ) {
+        return;
+    }
+
+    const now = Date.now();
+    const drawings = structuredClone(
+        pruneDrawings(programState.drawings, { now })
+    );
+    const pings = structuredClone(
+        prunePings(programState.pings, now)
+    );
+
+    previewState = { ...previewState, drawings, pings };
+    drawingUndoStack.length = 0;
+    syncMasterOverlays();
+    syncDrawControls();
+}
+
 function toggleTokenVisibility(tokenId) {
     const scene = previewState.sceneData;
     if (!scene) return;
@@ -3790,6 +5415,41 @@ function onEditorPointerDown(event) {
     const point = pointerPoint(event);
     const size = getEditorSize();
 
+    // Запоминаем точку клика для будущего появления указки
+    const pointerClickPoint = drawingMapPoint(point);
+    if (
+        pointerClickPoint &&
+        Number.isFinite(pointerClickPoint.x) &&
+        Number.isFinite(pointerClickPoint.y)
+    ) {
+        lastPointerMap = {
+            x: pointerClickPoint.x,
+            y: pointerClickPoint.y,
+        };
+    }
+
+    // Alt+клик создаёт пинг при любом инструменте
+    if (event.altKey) {
+        createPing(point);
+        event.preventDefault();
+        return;
+    }
+
+    if (mapTool === "ping") {
+        if (pingMode === "cursor") {
+            pulseCursorPointer(point);
+        } else {
+            createPing(point);
+        }
+        event.preventDefault();
+        return;
+    }
+
+    if (mapTool === "draw") {
+        startDrawingStroke(point, event);
+        return;
+    }
+
     if (mapTool === "walls") {
         startWallDrag(point, event);
         return;
@@ -3797,6 +5457,11 @@ function onEditorPointerDown(event) {
 
     if (mapTool === "erase") {
         startEraseDrag(point, event);
+        return;
+    }
+
+    if (mapTool === "fog") {
+        startFogDrag(point, event);
         return;
     }
 
@@ -3862,6 +5527,7 @@ function onEditorPointerMove(event) {
 
     if (!dragState) {
         updateEditorCursor(point);
+        updateCursorPointer(point);
         return;
     }
 
@@ -3874,6 +5540,16 @@ function onEditorPointerMove(event) {
 
     if (dragState.type === "erase") {
         eraseAtPoint(point);
+        return;
+    }
+
+    if (dragState.type === "fog") {
+        updateFogDrag(point);
+        return;
+    }
+
+    if (dragState.type === "drawing") {
+        updateDrawingStroke(point);
         return;
     }
 
@@ -3978,7 +5654,13 @@ function endEditorDrag(event) {
 
     if (event.pointerId !== dragState.pointerId) return;
 
-    finishWallEditorDrag();
+    if (dragState.type === "fog") {
+        finishFogDrag();
+    } else if (dragState.type === "drawing") {
+        finishDrawingStroke();
+    } else {
+        finishWallEditorDrag();
+    }
 
     try {
         editorCanvas.releasePointerCapture(event.pointerId);
@@ -4042,6 +5724,8 @@ function syncEditor() {
     mapView.setSelectedTokenId(
         mapTool === "tokens" ? selectedTokenId : null
     );
+    mapView.setDrawings(previewState.drawings || []);
+    mapView.setPings(previewState.pings || []);
 }
 
 // ---------------------------------------------------------------------------
@@ -4264,7 +5948,116 @@ function setupEditorEvents() {
 
     tokenRangeBtn.addEventListener("click", toggleSelectedTokenRange);
 
-    // Ctrl+Z — отмена последнего действия редактора стен
+    // Туман войны: режим, форма, кисть и быстрые действия
+    for (const button of fogModeButtons) {
+        button.addEventListener("click", () => {
+            fogMode =
+                button.dataset.fogMode === "hide"
+                    ? "hide"
+                    : "reveal";
+            syncFogControls();
+        });
+    }
+
+    for (const button of fogShapeButtons) {
+        button.addEventListener("click", () => {
+            fogShape =
+                button.dataset.fogShape === "rect"
+                    ? "rect"
+                    : "brush";
+            syncFogControls();
+        });
+    }
+
+    for (const button of fogBrushButtons) {
+        button.addEventListener("click", () => {
+            const size = Number(button.dataset.fogBrush);
+            fogBrushSize = [1, 2, 3].includes(size) ? size : 1;
+            syncFogControls();
+        });
+    }
+
+    fogEnabledInput.addEventListener("change", () => {
+        const fog = getPreviewFog();
+        fog.enabled = fogEnabledInput.checked;
+        applyFogState(fog);
+    });
+
+    fogOpenAllBtn.addEventListener("click", revealFogAll);
+    fogHideAllBtn.addEventListener("click", hideFogAll);
+    fogAroundBtn.addEventListener(
+        "click",
+        revealFogAroundSelectedToken
+    );
+
+    // Рисование
+    for (const button of drawColorButtons) {
+        button.addEventListener("click", () => {
+            const color = button.dataset.drawColor;
+            if (typeof color === "string" && color) {
+                drawColor = color;
+                syncDrawControls();
+            }
+        });
+    }
+
+    for (const button of drawWidthButtons) {
+        button.addEventListener("click", () => {
+            const width = Number(button.dataset.drawWidth);
+            if (Number.isFinite(width) && width > 0) {
+                drawWidth = width;
+                syncDrawControls();
+            }
+        });
+    }
+
+    drawTtlEnabledInput.addEventListener("change", () => {
+        drawTtlEnabled = drawTtlEnabledInput.checked;
+        syncDrawControls();
+    });
+
+    drawTtlSecondsInput.addEventListener("input", () => {
+        const raw = Number(drawTtlSecondsInput.value);
+        if (Number.isFinite(raw)) {
+            drawTtlSeconds = Math.min(
+                600,
+                Math.max(1, Math.round(raw))
+            );
+        }
+    });
+
+    drawTtlSecondsInput.addEventListener("change", () => {
+        const raw = Number(drawTtlSecondsInput.value);
+        drawTtlSeconds = Number.isFinite(raw)
+            ? Math.min(600, Math.max(1, Math.round(raw)))
+            : 8;
+        drawTtlSecondsInput.value = String(drawTtlSeconds);
+        syncDrawControls();
+    });
+
+    drawClearBtn.addEventListener("click", clearAllDrawings);
+
+    // Режимы пинга
+    for (const button of pingModeButtons) {
+        button.addEventListener("click", () => {
+            pingMode =
+                button.dataset.pingMode === "click"
+                    ? "click"
+                    : "cursor";
+            syncPingControls();
+            syncPointerForEditor();
+        });
+    }
+
+    // Чистим просроченные рисунки и пинги
+    window.setInterval(cleanupOverlays, OVERLAY_CLEANUP_MS);
+
+    syncFogControls();
+    syncDrawControls();
+    syncPingControls();
+    syncPointerForEditor();
+
+    // Ctrl+Z — отмена последнего действия активного инструмента
     window.addEventListener("keydown", (event) => {
         if (!(event.ctrlKey || event.metaKey)) return;
         if (event.shiftKey || event.altKey) return;
@@ -4272,6 +6065,21 @@ function setupEditorEvents() {
         if (isTextEntryTarget(event.target)) return;
         if (previewState.mode !== "map") return;
         if (dragState) return;
+
+        if (mapTool === "draw") {
+            if (drawingUndoStack.length === 0) return;
+            event.preventDefault();
+            undoDrawingAction();
+            return;
+        }
+
+        if (mapTool === "fog") {
+            if (fogUndoStack.length === 0) return;
+            event.preventDefault();
+            undoFogAction();
+            return;
+        }
+
         if (wallUndoStack.length === 0) return;
 
         event.preventDefault();
@@ -4333,6 +6141,20 @@ window.addEventListener("keyup", (event) => {
 
 window.addEventListener("blur", () => {
     setDialogueTalking(false);
+});
+
+// При уходе со страницы прячем указку, чтобы она не застыла на столе
+window.addEventListener("pagehide", () => {
+    const pointer = normalizePointerState(previewState.pointer);
+    if (!pointer.visible) return;
+    if (!isPointerSceneLive()) return;
+
+    programState = {
+        ...programState,
+        pointer: { ...pointer, visible: false },
+    };
+    programTakenOver = true;
+    socket.sendState(programState);
 });
 
 for (const button of buttons) {
