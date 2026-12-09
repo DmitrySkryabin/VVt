@@ -17,9 +17,9 @@
                 <button class="deck-tab active" type="button" role="tab"
                         aria-selected="true" data-tab="scenes">Сцены</button>
                 <button class="deck-tab" type="button" role="tab"
-                        aria-selected="false" data-tab="npc">NPC</button>
+                        aria-selected="false" data-tab="players">Игроки</button>
                 <button class="deck-tab" type="button" role="tab"
-                        aria-selected="false" data-tab="battles">Бои</button>
+                        aria-selected="false" data-tab="actors-npc">NPC</button>
                 <button class="deck-tab" type="button" role="tab"
                         aria-selected="false" data-tab="tracks">Треки</button>
             </div>
@@ -40,6 +40,57 @@
                         <button id="new-scene-btn" type="button" class="deck-btn" disabled>
                             новая сцена
                         </button>
+                    </div>
+                </div>
+
+                <div class="tab-panel actors-panel" data-panel="players" hidden>
+                    <div class="deck-section">
+                        <div class="deck-label">Игроки</div>
+                        <div class="deck-btn-row">
+                            <button id="player-new-btn" type="button" class="deck-btn">
+                                новый игрок
+                            </button>
+                            <button id="players-refresh-btn" type="button" class="deck-btn">
+                                обновить
+                            </button>
+                        </div>
+                        <div id="players-message" class="actors-message" hidden></div>
+                        <div id="players-list" class="actor-list"></div>
+                    </div>
+                </div>
+
+                <div class="tab-panel actors-panel" data-panel="actors-npc" hidden>
+                    <div class="deck-section">
+                        <div class="deck-label">Экземпляры</div>
+                        <div id="instances-message" class="actors-message" hidden></div>
+                        <div id="instances-list" class="actor-list instance-list"></div>
+                    </div>
+
+                    <div class="deck-section">
+                        <div class="deck-label">Шаблоны кампании</div>
+                        <div class="deck-btn-row">
+                            <button id="new-template-btn" type="button" class="deck-btn">
+                                новый шаблон
+                            </button>
+                            <button id="npc-refresh-btn" type="button" class="deck-btn">
+                                обновить списки
+                            </button>
+                        </div>
+                        <label class="deck-label" for="instance-count">Количество</label>
+                        <input id="instance-count" class="deck-input" type="number"
+                               min="1" max="200" step="1" value="1">
+                        <div id="campaign-templates-message"
+                             class="actors-message" hidden></div>
+                        <div id="campaign-templates-list"
+                             class="actor-template-list"></div>
+                    </div>
+
+                    <div class="deck-section">
+                        <div class="deck-label">Библиотека</div>
+                        <div id="library-templates-message"
+                             class="actors-message" hidden></div>
+                        <div id="library-templates-list"
+                             class="actor-template-list"></div>
                     </div>
                 </div>
 
@@ -88,18 +139,6 @@
 
                         <div id="npc-error" class="npc-error" hidden></div>
                     </form>
-                </div>
-                <div class="tab-panel battle-panel" data-panel="battles" hidden>
-                    <div class="deck-section">
-                        <div class="deck-label">Бои</div>
-                        <div id="battle-list" class="battle-list"></div>
-                        <button id="new-battle-btn" type="button" class="deck-btn" disabled>
-                            новый бой
-                        </button>
-                        <button id="quick-battle-btn" type="button" class="deck-btn" disabled>
-                            быстрый бой
-                        </button>
-                    </div>
                 </div>
                 <div class="tab-panel music-panel" data-panel="tracks" hidden>
                     <div class="deck-section">
@@ -171,96 +210,57 @@
 
                             </div>
 
-                            <!-- Редактор боя в предпросмотре -->
+                            <!-- Редактор боя в предпросмотре: сессия поверх актёров -->
                             <div id="battle-editor" class="battle-editor" hidden>
                                 <div class="battle-editor-toolbar">
-                                    <div id="battle-editor-name" class="battle-editor-name">
-                                        нет боя
+                                    <div class="battle-editor-headline">
+                                        <div id="battle-editor-name"
+                                             class="battle-editor-name">бой не идёт</div>
+                                        <span id="battle-save-indicator"
+                                              class="battle-save-indicator">нет боя</span>
                                     </div>
                                     <div class="battle-editor-actions">
                                         <label class="battle-music-field">
-                                            <span>музыка</span>
+                                            <span>музыка боя</span>
                                             <select id="battle-music-select"
                                                     class="battle-tool-select"></select>
                                         </label>
-                                        <button id="battle-save-as-btn" type="button"
-                                                class="battle-tool-btn" hidden>
-                                            сохранить как...
-                                        </button>
-                                        <button id="battle-add-open-btn" type="button"
-                                                class="battle-tool-btn" disabled>
-                                            добавить
-                                        </button>
                                         <button id="enemies-hp-toggle" type="button"
                                                 class="battle-tool-btn" disabled>
-                                            скрыть HP врагам
+                                            показать HP врагам
                                         </button>
                                         <button id="enemies-ac-toggle" type="button"
                                                 class="battle-tool-btn" disabled>
-                                            скрыть AC врагам
+                                            показать AC врагам
                                         </button>
-                                        <span id="battle-save-indicator"
-                                              class="battle-save-indicator">нет боя</span>
+                                        <select id="battle-add-player-select"
+                                                class="battle-tool-select">
+                                            <option value="">добавить игрока…</option>
+                                        </select>
+                                        <button id="battle-end-btn" type="button"
+                                                class="battle-tool-btn danger" disabled>
+                                            конец боя
+                                        </button>
                                     </div>
                                 </div>
 
                                 <div class="battle-editor-columns">
                                     <section class="battle-editor-column">
                                         <div class="battle-editor-column-title">Герои</div>
-                                        <div id="battle-heroes-list" class="battle-editor-list"></div>
+                                        <div id="battle-heroes-list"
+                                             class="battle-editor-list"></div>
                                     </section>
                                     <section class="battle-editor-column">
                                         <div class="battle-editor-column-title">Враги</div>
-                                        <div id="battle-enemies-list" class="battle-editor-list"></div>
+                                        <div id="battle-enemies-list"
+                                             class="battle-editor-list"></div>
                                     </section>
                                 </div>
 
-                                <form id="battle-add-form" class="battle-add-form" hidden>
-                                    <div class="battle-add-title">добавить участника</div>
-
-                                    <div class="battle-add-grid">
-                                        <label class="editor-field">
-                                            <span>Картинка</span>
-                                            <select id="battle-add-image"
-                                                    class="editor-input"></select>
-                                        </label>
-                                        <label class="editor-field">
-                                            <span>Имя</span>
-                                            <input id="battle-add-name" class="editor-input"
-                                                   type="text" autocomplete="off">
-                                        </label>
-                                        <label class="editor-field">
-                                            <span>Сторона</span>
-                                            <select id="battle-add-side" class="editor-input">
-                                                <option value="heroes">Герои</option>
-                                                <option value="enemies">Враги</option>
-                                            </select>
-                                        </label>
-                                        <label class="editor-field">
-                                            <span>HP</span>
-                                            <input id="battle-add-hp" class="editor-input"
-                                                   type="number" min="0" step="1" value="10">
-                                        </label>
-                                        <label class="editor-field">
-                                            <span>AC</span>
-                                            <input id="battle-add-ac" class="editor-input"
-                                                   type="number" min="0" step="1" value="10">
-                                        </label>
-                                        <label id="battle-add-count-field" class="editor-field" hidden>
-                                            <span>Количество</span>
-                                            <input id="battle-add-count" class="editor-input"
-                                                   type="number" min="1" max="20" step="1" value="1">
-                                        </label>
-                                    </div>
-
-                                    <div class="battle-add-actions">
-                                        <button id="battle-add-submit" type="submit"
-                                                class="battle-tool-btn">добавить</button>
-                                        <button id="battle-add-cancel" type="button"
-                                                class="battle-tool-btn">отмена</button>
-                                        <div id="battle-add-error" class="battle-add-error" hidden></div>
-                                    </div>
-                                </form>
+                                <div class="battle-editor-hint">
+                                    перетащите карточку игрока или NPC сюда,
+                                    чтобы добавить в бой
+                                </div>
                             </div>
                         </div>
 
@@ -511,6 +511,10 @@
                         <section class="editor-section">
                             <div class="editor-title">Токены</div>
 
+                            <div class="editor-note">
+                                свободный токен (без карточки)
+                            </div>
+
                             <label class="editor-field">
                                 <span>Картинка</span>
                                 <select id="token-image-select" class="editor-input"></select>
@@ -547,6 +551,12 @@
                             <div id="token-list" class="token-list"></div>
                         </section>
 
+                        <section class="editor-section selected-token-section">
+                            <div class="editor-title">Выбранный токен</div>
+                            <div id="selected-token-panel"
+                                 class="selected-token-panel"></div>
+                        </section>
+
                         <section class="editor-section">
                             <div class="editor-title">Камера игроков</div>
                             <button id="fit-view-btn" type="button" class="editor-btn">
@@ -560,6 +570,20 @@
 
                     <div id="save-indicator" class="save-indicator saved">сохранено</div>
                 </aside>
+
+                <!-- Карточка игрока или экземпляра NPC поверх правой зоны -->
+                <aside id="actor-card" class="actor-card" hidden
+                       aria-label="Карточка актёра">
+                    <div class="actor-card-head">
+                        <div id="actor-card-title" class="actor-card-title">Карточка</div>
+                        <div class="actor-card-head-actions">
+                            <span id="actor-card-save" class="actor-card-save"></span>
+                            <button id="actor-card-close" type="button"
+                                    class="actor-card-close" title="Закрыть (Esc)">×</button>
+                        </div>
+                    </div>
+                    <div id="actor-card-body" class="actor-card-body"></div>
+                </aside>
             </div>
 
             <section class="live-bar">
@@ -570,6 +594,18 @@
                     <input id="auto-live-toggle" type="checkbox">
                     <span>Сразу на стол</span>
                 </label>
+                <button id="back-to-map-btn" type="button"
+                        class="back-to-map-btn" hidden>
+                    ← на карту<span class="key">M</span>
+                </button>
+                <button id="to-battle-btn" type="button"
+                        class="to-battle-btn">
+                    ⚔ к бою<span class="key">B</span>
+                    <span id="battle-indicator" class="battle-indicator" hidden>
+                        <span class="battle-indicator-dot"></span>
+                        <span id="battle-indicator-count">0</span>
+                    </span>
+                </button>
             </section>
 
             <section class="controls" aria-label="Режимы предпросмотра">
@@ -590,6 +626,40 @@
     <button id="music-unlock-btn" class="music-unlock-btn" type="button" hidden>
         включить звук
     </button>
+
+    <!-- Модальное окно «Бой» из меню токена -->
+    <div id="battle-start-modal" class="battle-modal" hidden>
+        <div class="battle-modal-card" role="dialog" aria-label="Бой">
+            <div class="battle-modal-head">
+                <div class="battle-modal-title">Бой</div>
+                <button id="battle-start-close" type="button"
+                        class="actor-card-close" title="Закрыть (Esc)">×</button>
+            </div>
+
+            <div class="battle-modal-columns">
+                <section class="battle-modal-column">
+                    <div class="battle-modal-subtitle">Игроки</div>
+                    <div id="battle-start-players"
+                         class="battle-modal-list"></div>
+                </section>
+                <section class="battle-modal-column">
+                    <div class="battle-modal-subtitle">Противники</div>
+                    <div id="battle-start-enemies"
+                         class="battle-modal-list"></div>
+                </section>
+            </div>
+
+            <div class="battle-modal-actions">
+                <button id="battle-start-confirm" type="button"
+                        class="battle-tool-btn primary">Начать бой</button>
+                <button id="battle-start-cancel" type="button"
+                        class="battle-tool-btn">отмена</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Контекстное меню токена-ссылки -->
+    <div id="token-menu" class="token-menu" hidden></div>
 
     <script type="module" src="/static/master.js"></script>
 </body>

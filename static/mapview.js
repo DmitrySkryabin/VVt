@@ -463,6 +463,68 @@ function drawTokenName(ctx, text, centerX, topY, screenSize, extraNote) {
     ctx.restore();
 }
 
+function tokenInitial(token) {
+    if (token && token.lost) return "?";
+    const name =
+        token && typeof token.name === "string" ? token.name.trim() : "";
+    return name ? name[0].toUpperCase() : "?";
+}
+
+function drawTokenFallback(ctx, token, rect) {
+    // Картинки нет: кружок с первой буквой имени. Потерянная ссылка — «?».
+    const centerX = rect.x + rect.w / 2;
+    const centerY = rect.y + rect.h / 2;
+    const radius = Math.max(4, Math.min(rect.w, rect.h) * 0.34);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(centerX, centerY, radius, 0, Math.PI * 2);
+    ctx.fillStyle = token && token.lost
+        ? "rgba(70, 24, 28, 0.95)"
+        : "rgba(44, 48, 58, 0.95)";
+    ctx.fill();
+    ctx.strokeStyle = token && token.lost ? "#ff6b6b" : "rgba(255, 255, 255, 0.55)";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    const letterSize = Math.max(10, radius * 1.25);
+    ctx.font = `600 ${letterSize}px "Segoe UI", system-ui, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = "#f2efe6";
+    ctx.fillText(tokenInitial(token), centerX, centerY + 1);
+    ctx.restore();
+}
+
+function drawDeadMark(ctx, rect) {
+    // Небольшой крест поверх «трупа» — заметен и игрокам, и мастеру
+    const centerX = rect.x + rect.w / 2;
+    const centerY = rect.y + rect.h / 2;
+    const arm = Math.max(4, Math.min(rect.w, rect.h) * 0.16);
+    const lineWidth = Math.max(2, arm * 0.32);
+
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.strokeStyle = "rgba(0, 0, 0, 0.8)";
+    ctx.lineWidth = lineWidth + 3;
+    ctx.beginPath();
+    ctx.moveTo(centerX - arm, centerY - arm);
+    ctx.lineTo(centerX + arm, centerY + arm);
+    ctx.moveTo(centerX + arm, centerY - arm);
+    ctx.lineTo(centerX - arm, centerY + arm);
+    ctx.stroke();
+
+    ctx.strokeStyle = "#ff5d5d";
+    ctx.lineWidth = lineWidth;
+    ctx.beginPath();
+    ctx.moveTo(centerX - arm, centerY - arm);
+    ctx.lineTo(centerX + arm, centerY + arm);
+    ctx.moveTo(centerX + arm, centerY - arm);
+    ctx.lineTo(centerX - arm, centerY + arm);
+    ctx.stroke();
+    ctx.restore();
+}
+
 function drawToken(
     ctx,
     token,
@@ -487,26 +549,59 @@ function drawToken(
     }
 
     const hidden = token.visible === false;
+    const dead = token.dead === true;
+    const lost = token.lost === true;
     const screenSide = Math.min(Math.abs(rect.w), Math.abs(rect.h));
 
     ctx.save();
-    ctx.globalAlpha = hidden ? 0.35 : 1;
-
-    // Подложка на случай, если картинка ещё не загрузилась
-    ctx.fillStyle = "rgba(18, 18, 24, 0.75)";
-    ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+    // Потерянная ссылка видна только мастеру: полупрозрачная и с «?»
+    ctx.globalAlpha = hidden ? 0.35 : lost ? 0.55 : 1;
 
     if (image) {
-        drawImageCover(ctx, image, rect.x, rect.y, rect.w, rect.h);
-    } else {
-        ctx.fillStyle = "rgba(255, 255, 255, 0.16)";
+        // Подложка на случай, если картинка ещё не загрузилась
+        ctx.fillStyle = "rgba(18, 18, 24, 0.75)";
         ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+
+        // Мёртвый токен: серый и затемнённый примерно на половину
+        if (dead) {
+            ctx.filter = "grayscale(1) brightness(0.65)";
+        }
+        drawImageCover(ctx, image, rect.x, rect.y, rect.w, rect.h);
+        ctx.filter = "none";
+
+        if (dead) {
+            ctx.fillStyle = "rgba(8, 8, 12, 0.18)";
+            ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+        }
+
+        ctx.strokeStyle = "rgba(0, 0, 0, 0.65)";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(
+            rect.x + 0.5,
+            rect.y + 0.5,
+            rect.w - 1,
+            rect.h - 1
+        );
+    } else {
+        // Без картинки — только кружок, без квадратной подложки
+        drawTokenFallback(ctx, token, rect);
     }
 
-    ctx.strokeStyle = "rgba(0, 0, 0, 0.65)";
-    ctx.lineWidth = 1;
-    ctx.strokeRect(rect.x + 0.5, rect.y + 0.5, rect.w - 1, rect.h - 1);
     ctx.restore();
+
+    if (dead) {
+        drawDeadMark(ctx, rect);
+    }
+
+    if (role === "master" && lost) {
+        // Красная пунктирная рамка потерянной ссылки
+        ctx.save();
+        ctx.strokeStyle = "rgba(255, 72, 72, 0.95)";
+        ctx.lineWidth = 2;
+        ctx.setLineDash([6, 4]);
+        ctx.strokeRect(rect.x, rect.y, rect.w, rect.h);
+        ctx.restore();
+    }
 
     if (role === "master" && hidden) {
         // Пометка скрытого токена видна только мастеру
@@ -518,13 +613,17 @@ function drawToken(
         ctx.restore();
     }
 
+    const noteParts = [];
+    if (role === "master" && hidden) noteParts.push("(скрыт)");
+    if (role === "master" && dead) noteParts.push("(мёртв)");
+
     drawTokenName(
         ctx,
-        token.name || "",
+        lost ? "потерян" : token.name || "",
         rect.x + rect.w / 2,
         rect.y + rect.h + 2,
         screenSide,
-        role === "master" && hidden ? "(скрыт)" : ""
+        noteParts.join(" ")
     );
 
     if (role === "master" && selected) {
@@ -1393,12 +1492,18 @@ export class MapView {
         this.campaignId = null;
         this.viewport = null; // используется только в роли master
         this.selectedTokenId = null;
+        // Рамки возможных целей в режиме «Атаковать» (только мастер)
+        this.attackTargetIds = new Set();
         this.wallPreview = null;
         this.fogRectPreview = null;
         this.drawings = [];
         this.pings = [];
         this.pointer = null;
         this.drawingExpiryTimer = null;
+        // Короткая подсветка токена (например, при попытке добавить дубль)
+        this.flashTokenId = null;
+        this.flashUntil = 0;
+        this.flashTimer = null;
         // В диалоговом фоне токены не нужны — только карта и сетка
         this.showTokens = options.showTokens !== false;
 
@@ -1460,6 +1565,47 @@ export class MapView {
 
     setSelectedTokenId(tokenId) {
         this.selectedTokenId = tokenId;
+        this.requestRender();
+    }
+
+    // Подсветка всех токенов-целей в режиме прицеливания.
+    // Пустой массив выключает подсветку.
+    setAttackTargets(tokenIds) {
+        this.attackTargetIds = new Set(
+            Array.isArray(tokenIds)
+                ? tokenIds.filter((id) => typeof id === "string" && id)
+                : []
+        );
+        this.requestRender();
+    }
+
+    // Подсветить токен на ~1 секунду (рамка пульсирует).
+    flashToken(tokenId, duration = 1000) {
+        if (!tokenId) return;
+
+        this.flashTokenId = tokenId;
+        this.flashUntil = Date.now() + Math.max(100, Number(duration) || 1000);
+
+        if (this.flashTimer === null) {
+            this.flashTimer = window.setInterval(() => {
+                if (Date.now() >= this.flashUntil) {
+                    this.stopTokenFlash();
+                    return;
+                }
+                this.requestRender();
+            }, 50);
+        }
+
+        this.requestRender();
+    }
+
+    stopTokenFlash() {
+        if (this.flashTimer !== null) {
+            window.clearInterval(this.flashTimer);
+            this.flashTimer = null;
+        }
+        this.flashTokenId = null;
+        this.flashUntil = 0;
         this.requestRender();
     }
 
@@ -1622,7 +1768,9 @@ export class MapView {
         if (this.showTokens) {
             if (this.role === "master") {
                 const selected = tokens.find(
-                    (token) => token.id === this.selectedTokenId
+                    (token) =>
+                        token.id === this.selectedTokenId &&
+                        token.dead !== true
                 );
                 if (selected) {
                     drawReachableCells(
@@ -1646,6 +1794,7 @@ export class MapView {
                             token.id === this.selectedTokenId &&
                             token.visible !== false &&
                             token.showRange === true &&
+                            token.dead !== true &&
                             !isFoggedToken(token)
                     );
                     if (focused) {
@@ -1664,6 +1813,7 @@ export class MapView {
                         if (
                             token.visible === false ||
                             token.showRange !== true ||
+                            token.dead === true ||
                             isFoggedToken(token)
                         ) {
                             continue;
@@ -1735,6 +1885,69 @@ export class MapView {
                 this.role,
                 gridCells
             );
+        }
+
+        // Короткая подсветка токена поверх тумана (только мастер)
+        if (
+            this.role === "master" &&
+            this.flashTokenId &&
+            Date.now() < this.flashUntil
+        ) {
+            const flashed = tokens.find(
+                (token) => token.id === this.flashTokenId
+            );
+            if (flashed) {
+                const rect = mapRectToScreen(
+                    tokenMapRect(flashed, grid),
+                    viewport,
+                    width,
+                    height
+                );
+                const pulse =
+                    0.5 + 0.5 * Math.sin((Date.now() % 360) / 360 * Math.PI * 2);
+                ctx.save();
+                ctx.strokeStyle = `rgba(255, 226, 120, ${0.55 + pulse * 0.45})`;
+                ctx.lineWidth = 3 + pulse * 2.5;
+                ctx.strokeRect(
+                    rect.x - 4,
+                    rect.y - 4,
+                    rect.w + 8,
+                    rect.h + 8
+                );
+                ctx.restore();
+            }
+        }
+
+        // Рамки возможных целей в режиме «Атаковать» (только мастер)
+        if (
+            this.role === "master" &&
+            this.attackTargetIds &&
+            this.attackTargetIds.size > 0
+        ) {
+            for (const token of tokens) {
+                if (!token || !this.attackTargetIds.has(token.id)) {
+                    continue;
+                }
+                const rect = mapRectToScreen(
+                    tokenMapRect(token, grid),
+                    viewport,
+                    width,
+                    height
+                );
+                ctx.save();
+                ctx.strokeStyle = "rgba(255, 92, 92, 0.95)";
+                ctx.lineWidth = 2.5;
+                ctx.setLineDash([7, 4]);
+                ctx.shadowColor = "rgba(255, 60, 60, 0.65)";
+                ctx.shadowBlur = 8;
+                ctx.strokeRect(
+                    rect.x - 3,
+                    rect.y - 3,
+                    rect.w + 6,
+                    rect.h + 6
+                );
+                ctx.restore();
+            }
         }
 
         // Рисунки и пинги лежат поверх тумана
@@ -1823,6 +2036,10 @@ export class MapView {
         if (this.drawingExpiryTimer !== null) {
             window.clearTimeout(this.drawingExpiryTimer);
             this.drawingExpiryTimer = null;
+        }
+        if (this.flashTimer !== null) {
+            window.clearInterval(this.flashTimer);
+            this.flashTimer = null;
         }
     }
 }

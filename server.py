@@ -23,6 +23,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from actors import router as actors_router
+
 # На Windows при перенаправленном выводе кодировка может быть cp1251/cp1252.
 # Переключаем стандартные потоки на UTF-8, чтобы русский текст не ломал запуск.
 for _stream in (sys.stdout, sys.stderr):
@@ -40,6 +42,7 @@ BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 ASSETS_DIR = BASE_DIR / "assets"
 CAMPAIGNS_DIR = BASE_DIR / "campaigns"
+LIBRARY_DIR = BASE_DIR / "library"
 
 HOST = "0.0.0.0"
 PORT = 8000
@@ -51,7 +54,18 @@ VALID_MODES = {"map", "dialogue", "battle", "blank"}
 ID_RE = re.compile(r"^[a-z0-9_-]+$")
 
 # Подпапки, которые должны существовать в каждой кампании
-CAMPAIGN_SUBDIRS = ("maps", "tokens", "npc", "music", "scenes", "encounters")
+CAMPAIGN_SUBDIRS = (
+    "maps",
+    "tokens",
+    "npc",
+    "music",
+    "scenes",
+    "encounters",
+    "actors",
+    "actors/npcs",
+    "actors/players",
+    "actors/.trash",
+)
 
 # Транслитерация для генерации id из названий на кириллице
 TRANSLIT = {
@@ -62,14 +76,16 @@ TRANSLIT = {
     "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
 }
 
-# Папка кампаний должна существовать до монтирования статики
+# Папки кампаний и библиотеки должны существовать до монтирования статики
 CAMPAIGNS_DIR.mkdir(parents=True, exist_ok=True)
+LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
 
 # ---------------------------------------------------------------------------
 # Приложение и состояние
 # ---------------------------------------------------------------------------
 
 app = FastAPI(title="Пульт мастера")
+app.include_router(actors_router)
 
 # Единственное текущее состояние сцены (хранится в памяти, без БД).
 # Валидируется только mode, остальные поля сохраняются как есть.
@@ -269,6 +285,43 @@ def ensure_campaign_json(campaign_dir: Path) -> None:
     )
 
 
+def ensure_player_visibility_defaults(campaign_dir: Path) -> None:
+    """Добавляет showHp/showAc старым player.json, не трогая прочее."""
+    players_dir = campaign_dir / "actors" / "players"
+    if not players_dir.is_dir():
+        return
+
+    for folder in players_dir.iterdir():
+        if not folder.is_dir():
+            continue
+        path = folder / "player.json"
+        if not path.is_file():
+            continue
+        try:
+            data = read_json(path)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+
+        changed = False
+        if "showHp" not in data:
+            data["showHp"] = True
+            changed = True
+        if "showAc" not in data:
+            data["showAc"] = True
+            changed = True
+        if not changed:
+            continue
+
+        try:
+            atomic_write_json(path, data)
+        except OSError as error:
+            print(
+                f"Не удалось обновить {path}: {error}"
+            )
+
+
 def scan_campaigns() -> None:
     """При старте дозаполняет служебные файлы существующих кампаний."""
     for entry in sorted(CAMPAIGNS_DIR.iterdir()):
@@ -276,6 +329,7 @@ def scan_campaigns() -> None:
             continue
         try:
             ensure_campaign_json(entry)
+            ensure_player_visibility_defaults(entry)
         except OSError as error:
             # Проблемная папка не должна мешать запуску сервера
             print(f"Не удалось подготовить кампанию {entry.name}: {error}")
@@ -610,6 +664,67 @@ def delete_npc(campaign_id: str, npc_id: str) -> dict[str, bool]:
     return {"ok": True}
 
 
+# ---------------------------------------------------------------------------
+# Сессия боя: ссылки на игроков и экземпляры NPC
+# ---------------------------------------------------------------------------
+
+
+def battle_path(campaign_dir: Path) -> Path:
+    """Файл сессии боя кампании."""
+    return campaign_dir / "actors" / "battle.json"
+
+
+def default_battle_session() -> dict[str, Any]:
+    """Пустая сессия боя по умолчанию."""
+    return {
+        "version": 1,
+        "active": False,
+        "scene": None,
+        "participants": [],
+        "music": None,
+    }
+
+
+@app.get("/api/campaigns/{campaign_id}/battle")
+def get_battle(campaign_id: str) -> dict[str, Any]:
+    """Сессия боя кампании; если файла ещё нет — пустая сессия."""
+    campaign_dir = campaign_path(campaign_id)
+    if not (campaign_dir / "campaign.json").is_file():
+        raise HTTPException(status_code=404, detail="Кампания не найдена")
+
+    path = battle_path(campaign_dir)
+    if not path.is_file():
+        return default_battle_session()
+
+    try:
+        data = read_json(path)
+    except (OSError, json.JSONDecodeError) as error:
+        raise HTTPException(
+            status_code=500, detail="Файл battle.json повреждён"
+        ) from error
+    if not isinstance(data, dict):
+        raise HTTPException(
+            status_code=500, detail="Файл battle.json повреждён"
+        )
+    return data
+
+
+@app.put("/api/campaigns/{campaign_id}/battle")
+def save_battle(
+    campaign_id: str,
+    payload: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    """Сохраняет сессию боя целиком, не удаляя неизвестные поля."""
+    campaign_dir = campaign_path(campaign_id)
+    if not (campaign_dir / "campaign.json").is_file():
+        raise HTTPException(status_code=404, detail="Кампания не найдена")
+
+    data = dict(payload)
+    data.setdefault("version", 1)
+    atomic_write_json(battle_path(campaign_dir), data)
+    return data
+
+
 def encounter_dir(campaign_dir: Path) -> Path:
     """Папка боёв кампании."""
     return campaign_dir / "encounters"
@@ -857,6 +972,7 @@ def delete_scene(campaign_id: str, scene_id: str) -> dict[str, bool]:
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 app.mount("/assets", StaticFiles(directory=ASSETS_DIR), name="assets")
 app.mount("/campaigns", StaticFiles(directory=CAMPAIGNS_DIR), name="campaigns")
+app.mount("/library", StaticFiles(directory=LIBRARY_DIR), name="library")
 
 # ---------------------------------------------------------------------------
 # WebSocket

@@ -7,6 +7,30 @@ import {
     normalizeMusicState,
 } from "./music.js";
 import {
+    initActorsDeck,
+    setActorsCampaign,
+    getActorsSnapshot,
+    getActorDialogueInfo,
+    openActorCard,
+    setActorDead,
+    createInstanceForTemplate,
+    adjustActorHp,
+} from "./actors.js";
+import {
+    initBattle,
+    setBattleCampaign,
+    setBattleActors,
+    setBattleMusicFiles,
+    getBattleSession,
+    isActive as isBattleActive,
+    getResolvedBattle,
+    addActorToBattle,
+    startBattleFromAttack,
+    openBattleStartModal,
+    renderBattleEditor,
+    flushBattleSave,
+} from "./battle.js";
+import {
     normalizeWalls,
     removeWallEdge,
 } from "./movement.js";
@@ -102,6 +126,12 @@ let programState = {
     music: createDefaultMusicState(),
 };
 
+// Сырые токены сцены, которая сейчас в эфире. В programState.sceneData
+// лежат уже resolved-токены (для игроков), а здесь — исходные ссылки
+// на игроков/экземпляры и свободные токены. Нужно, чтобы пересчитывать
+// resolved-версию при изменении карточек и применять живые правки.
+let programRawTokens = [];
+
 // Пользователь уже выводил что-то на стол в этой сессии.
 // Нужно, чтобы после переподключения отправить актуальный programState,
 // но не затирать состояние сервера при простой перезагрузке страницы.
@@ -132,20 +162,13 @@ let npcFiles = [];
 let musicFiles = [];
 let editingNpcId = null;
 
-// Бои
-let encounters = []; // [{ id, name }]
-let currentEncounterId = null;
-let isQuickBattle = false;
-let currentEncounterRaw = null;
-let battleSaveTimer = null;
-let battlePendingRevision = 0;
-let battleSavedRevision = 0;
-let battleSaveChain = Promise.resolve();
+// Бой: живое обновление стола не чаще ~10 раз в секунду
+const BATTLE_LIVE_INTERVAL_MS = 100;
+let battleLiveTimer = null;
+let lastBattleLiveSendAt = 0;
 
-// Идентичность выбранного боя для "тот же бой в эфире".
-// Для быстрого боя id == null, поэтому сравниваем токен выбора.
-let battleSelectionToken = 0;
-let programBattleToken = null;
+// Режим «Атаковать»: выбранный нападающий и подсвеченные цели
+let attackTargeting = null;
 
 // Пока мастер не получил серверное состояние, команды музыки
 // не отправляем, чтобы не затереть mode/scene дефолтами
@@ -215,6 +238,7 @@ const mapEditorEl = document.getElementById("map-editor");
 const editorCanvas = document.getElementById("editor-canvas");
 const goLiveBtn = document.getElementById("go-live-btn");
 const autoLiveToggle = document.getElementById("auto-live-toggle");
+const backToMapBtn = document.getElementById("back-to-map-btn");
 const tabButtons = Array.from(document.querySelectorAll(".deck-tab"));
 const tabPanels = Array.from(document.querySelectorAll(".tab-panel"));
 
@@ -230,6 +254,10 @@ const tokenSizeInput = document.getElementById("token-size-input");
 const tokenSpeedInput = document.getElementById("token-speed-input");
 const addTokenBtn = document.getElementById("add-token-btn");
 const tokenListEl = document.getElementById("token-list");
+const selectedTokenPanelEl = document.getElementById(
+    "selected-token-panel"
+);
+const tokenMenuEl = document.getElementById("token-menu");
 const fitViewBtn = document.getElementById("fit-view-btn");
 const cameraWholeMapBtn = document.getElementById("camera-whole-map-btn");
 const saveIndicator = document.getElementById("save-indicator");
@@ -301,36 +329,14 @@ const npcColorInput = document.getElementById("npc-color-input");
 const npcCancelBtn = document.getElementById("npc-cancel-btn");
 const npcError = document.getElementById("npc-error");
 
-// Вкладка «Бои»
-const battleListEl = document.getElementById("battle-list");
-const newBattleBtn = document.getElementById("new-battle-btn");
-const quickBattleBtn = document.getElementById("quick-battle-btn");
-
-// Редактор боя
+// Бой: редактор рисует модуль battle.js, мастеру нужны кнопка
+// «к бою» и индикатор активной сессии
 const battleEditorEl = document.getElementById("battle-editor");
-const battleEditorName = document.getElementById("battle-editor-name");
-const battleSaveAsBtn = document.getElementById("battle-save-as-btn");
-const battleAddOpenBtn = document.getElementById("battle-add-open-btn");
-const enemiesHpToggle = document.getElementById("enemies-hp-toggle");
-const enemiesAcToggle = document.getElementById("enemies-ac-toggle");
-const battleSaveIndicator = document.getElementById(
-    "battle-save-indicator"
+const toBattleBtn = document.getElementById("to-battle-btn");
+const battleIndicator = document.getElementById("battle-indicator");
+const battleIndicatorCount = document.getElementById(
+    "battle-indicator-count"
 );
-const battleHeroesList = document.getElementById("battle-heroes-list");
-const battleEnemiesList = document.getElementById("battle-enemies-list");
-const battleAddForm = document.getElementById("battle-add-form");
-const battleAddImage = document.getElementById("battle-add-image");
-const battleAddName = document.getElementById("battle-add-name");
-const battleAddSide = document.getElementById("battle-add-side");
-const battleAddHp = document.getElementById("battle-add-hp");
-const battleAddAc = document.getElementById("battle-add-ac");
-const battleAddCountField = document.getElementById(
-    "battle-add-count-field"
-);
-const battleAddCount = document.getElementById("battle-add-count");
-const battleAddCancel = document.getElementById("battle-add-cancel");
-const battleAddError = document.getElementById("battle-add-error");
-const battleMusicSelect = document.getElementById("battle-music-select");
 
 // Музыка
 const musicListEl = document.getElementById("music-list");
@@ -400,6 +406,7 @@ new GameSocket("players", {
         // эфира в предпросмотр, если открыта та же сцена
         if (!wasLoaded) {
             syncPreviewOverlaysFromProgram();
+            void loadProgramRawTokensFromFile();
         }
 
         if (hideRestoredPointer) {
@@ -574,8 +581,13 @@ function musicForGoLive() {
     const current = ensureProgramMusicState();
 
     let track = null;
-    if (previewState.mode === "battle" && previewState.battle) {
-        track = previewState.battle.music || null;
+    if (previewState.mode === "battle") {
+        // Музыка боя хранится в сессии, а не в собранном battle
+        const session = getBattleSession();
+        track =
+            session && typeof session.music === "string"
+                ? session.music
+                : null;
     } else if (previewState.mode === "map" && previewState.sceneData) {
         track = previewState.sceneData.music || null;
     }
@@ -703,21 +715,9 @@ function renderSceneMusicSelect() {
     sceneMusicSelect.disabled = !scene;
 }
 
-function renderBattleMusicSelect() {
-    const battle = previewState.battle;
-    const current =
-        battle && typeof battle.music === "string"
-            ? battle.music
-            : "";
-
-    fillMusicSelect(battleMusicSelect, current);
-    battleMusicSelect.disabled = !battle;
-}
-
 function renderMusicUi() {
     renderMusicTab();
     renderSceneMusicSelect();
-    renderBattleMusicSelect();
 }
 
 function normalizeState(state) {
@@ -786,6 +786,100 @@ function updatePreviewLabel() {
 
 function updateProgramLabel() {
     programSceneNameEl.textContent = sceneNameOf(programState);
+    updateBackToMapButton();
+}
+
+// Кнопка «← на карту» видна, когда в эфире диалог или бой.
+function updateBackToMapButton() {
+    if (!backToMapBtn) return;
+    backToMapBtn.hidden =
+        programState.mode !== "dialogue" &&
+        programState.mode !== "battle";
+}
+
+// Возврат из эфирного диалога/боя на карту: режим меняется, кампания,
+// сцена и sceneData остаются прежними, сессия боя не сбрасывается.
+// Музыку не трогаем.
+function returnToMapLive() {
+    if (
+        programState.mode !== "dialogue" &&
+        programState.mode !== "battle"
+    ) {
+        return;
+    }
+
+    closeTokenMenu();
+    cancelAttackTargeting();
+    clearBattleLiveTimer();
+
+    const previousMode = programState.mode;
+
+    programState = {
+        ...programState,
+        mode: "map",
+    };
+    programTakenOver = true;
+    socket.sendState(programState);
+    updateProgramLabel();
+
+    // Если в предпросмотре открыта та же сцена, синхронизируем и его
+    if (
+        previewState.campaign === programState.campaign &&
+        previewState.scene === programState.scene &&
+        previewState.mode === previousMode
+    ) {
+        previewState = { ...previewState, mode: "map" };
+        persistPreview();
+        renderPreviewUi();
+        postPreviewToCue();
+    }
+}
+
+// Вход в бой на столе (кнопка B и синхронизация после добавления).
+// Кампания, сцена и sceneData эфира не меняются, сессия та же.
+function enterBattleOnAir() {
+    if (!isBattleActive() || !programStateLoaded) return;
+
+    if (
+        programState.campaign &&
+        programState.campaign !== currentCampaignId
+    ) {
+        return;
+    }
+
+    const resolved = getResolvedBattle();
+    if (!resolved) return;
+
+    closeTokenMenu();
+    cancelAttackTargeting();
+    clearBattleLiveTimer();
+
+    programState = {
+        ...programState,
+        mode: "battle",
+        battle: structuredClone(resolved),
+    };
+    programTakenOver = true;
+    socket.sendState(programState);
+    updateProgramLabel();
+
+    playBattleMusic();
+
+    // Если в предпросмотре та же сцена — показываем редактор боя
+    if (
+        previewState.campaign === programState.campaign &&
+        previewState.scene === programState.scene &&
+        previewState.mode !== "battle"
+    ) {
+        previewState = {
+            ...previewState,
+            mode: "battle",
+            battle: structuredClone(resolved),
+        };
+        persistPreview();
+        renderPreviewUi();
+        postPreviewToCue();
+    }
 }
 
 function highlightActiveMode() {
@@ -811,14 +905,205 @@ function isPreviewSceneOnAir() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Токены-ссылки на игроков и экземпляры NPC
+// ---------------------------------------------------------------------------
+
+function tokenNumber(value, fallback) {
+    const number = Number(value);
+    return Number.isFinite(number) ? number : fallback;
+}
+
+function actorSnapshotForCampaign(campaignId) {
+    if (!campaignId) return null;
+    const snapshot = getActorsSnapshot();
+    if (!snapshot || snapshot.campaignId !== campaignId) return null;
+    return snapshot;
+}
+
+function findPlayerEntry(snapshot, id) {
+    if (!snapshot || !Array.isArray(snapshot.players)) return null;
+    return (
+        snapshot.players.find(
+            (entry) => entry && entry.id === id && !entry.error
+        ) || null
+    );
+}
+
+function findInstanceEntry(snapshot, id) {
+    if (!snapshot || !Array.isArray(snapshot.instances)) return null;
+    return (
+        snapshot.instances.find(
+            (entry) => entry && entry.id === id && !entry.error
+        ) || null
+    );
+}
+
+function findTemplateEntry(snapshot, id) {
+    if (!snapshot || !Array.isArray(snapshot.campaignTemplates)) {
+        return null;
+    }
+    return (
+        snapshot.campaignTemplates.find(
+            (entry) => entry && entry.id === id && !entry.error
+        ) || null
+    );
+}
+
+/**
+ * Превращает один токен-ссылку в обычный токен прежнего формата.
+ * Свободные токены (без ref) возвращаются как есть.
+ * Для мастера потерянные ссылки можно пометить (includeLost).
+ * Для эфира и cue потерянные ссылки не попадают вовсе.
+ */
+function resolveActorToken(rawToken, snapshot, { includeLost = false } = {}) {
+    if (!rawToken || typeof rawToken !== "object") return null;
+
+    const x = tokenNumber(rawToken.x, 0);
+    const y = tokenNumber(rawToken.y, 0);
+    const hasRef =
+        rawToken.ref && typeof rawToken.ref === "object";
+
+    if (!hasRef) {
+        // Старый свободный токен: поля имени, картинки, размера и
+        // скорости берутся из самого файла сцены.
+        return { ...rawToken };
+    }
+
+    const base = {
+        id: rawToken.id,
+        x,
+        y,
+        visible: rawToken.visible !== false,
+        showRange: Boolean(rawToken.showRange),
+    };
+
+    const ref = rawToken.ref;
+    let resolved = null;
+
+    if (ref.type === "player" && typeof ref.id === "string") {
+        const entry = findPlayerEntry(snapshot, ref.id);
+        if (entry) {
+            resolved = {
+                name: entry.name || entry.id,
+                image: entry.hasToken ? entry.tokenPath : null,
+                size: Math.max(0.25, tokenNumber(entry.size, 1)),
+                speed: Math.max(0, tokenNumber(entry.speed, 30)),
+                dead: Boolean(entry.dead),
+            };
+        }
+    } else if (ref.type === "instance" && typeof ref.id === "string") {
+        const instance = findInstanceEntry(snapshot, ref.id);
+        if (instance) {
+            const template = findTemplateEntry(
+                snapshot,
+                instance.template
+            );
+            resolved = {
+                name: instance.name || instance.id,
+                // Картинка токена берётся у шаблона экземпляра
+                image:
+                    template && template.hasToken
+                        ? template.tokenPath
+                        : null,
+                size: Math.max(0.25, tokenNumber(instance.size, 1)),
+                speed: Math.max(0, tokenNumber(instance.speed, 0)),
+                dead: Boolean(instance.dead),
+            };
+        }
+    }
+
+    if (!resolved) {
+        if (!includeLost) return null;
+        return {
+            ...base,
+            name: "потерян",
+            image: null,
+            size: 1,
+            speed: 0,
+            dead: false,
+            lost: true,
+        };
+    }
+
+    return {
+        ...base,
+        name: resolved.name,
+        image: resolved.image,
+        size: resolved.size,
+        speed: resolved.speed,
+        dead: resolved.dead,
+    };
+}
+
+function resolveSceneTokens(
+    sceneData,
+    campaignId,
+    { forPlayers = false } = {}
+) {
+    if (!sceneData || typeof sceneData !== "object") return sceneData;
+
+    const snapshot = actorSnapshotForCampaign(campaignId);
+    const tokens = [];
+
+    for (const rawToken of getTokens(sceneData)) {
+        const token = resolveActorToken(rawToken, snapshot, {
+            includeLost: !forPlayers,
+        });
+        if (token) tokens.push(token);
+    }
+
+    return {
+        ...sceneData,
+        tokens,
+    };
+}
+
+// Resolved-версия сцены для мастера: ссылки превращены в обычные
+// токены, потерянные ссылки помечены и остаются видимыми только мастеру.
+function resolveTokens(sceneData) {
+    return resolveSceneTokens(
+        sceneData,
+        previewState.campaign,
+        { forPlayers: false }
+    );
+}
+
+function getResolvedPreviewScene() {
+    if (!previewState.sceneData) return null;
+    return resolveTokens(previewState.sceneData);
+}
+
+function getResolvedPreviewToken(tokenId) {
+    const scene = getResolvedPreviewScene();
+    if (!scene) return null;
+    return (
+        getTokens(scene).find(
+            (token) => token && token.id === tokenId
+        ) || null
+    );
+}
+
 // Отправляем состояние предпросмотра в cue-iframe через postMessage.
-// На сервер предпросмотр не уходит.
+// На сервер предпросмотр не уходит. Cue — это экран игроков, поэтому
+// в него попадают только resolved-токены без потерянных ссылок.
 function postPreviewToCue() {
     const cueWindow = previewFrame.contentWindow;
     if (!cueWindow) return;
 
+    const cueState = previewState.sceneData
+        ? {
+              ...previewState,
+              sceneData: resolveSceneTokens(
+                  previewState.sceneData,
+                  previewState.campaign,
+                  { forPlayers: true }
+              ),
+          }
+        : previewState;
+
     cueWindow.postMessage(
-        { type: "preview-state", state: previewState },
+        { type: "preview-state", state: cueState },
         location.origin
     );
 }
@@ -852,13 +1137,19 @@ function commitSceneData(
     previewState = { ...previewState, sceneData: nextScene };
 
     if (mapView) {
-        mapView.setScene(nextScene, previewState.campaign);
+        mapView.setScene(
+            resolveSceneTokens(nextScene, previewState.campaign),
+            previewState.campaign
+        );
         mapView.setSelectedTokenId(
             mapTool === "tokens" ? selectedTokenId : null
         );
     }
 
-    if (refreshTokens) renderTokenList();
+    if (refreshTokens) {
+        renderTokenList();
+        renderSelectedTokenPanel();
+    }
     if (refreshFiles) renderFileSelects();
 
     syncGridInputs();
@@ -906,6 +1197,17 @@ function pushLiveSceneEdit(edit, previewScene) {
         const programToken = programTokens.find(
             (token) => token && token.id === edit.tokenId
         );
+
+        // Позиция хранится и в сырых токенах: если ссылка была
+        // потерянной, токен появится на столе уже в новом месте.
+        const rawToken = programRawTokens.find(
+            (token) => token && token.id === edit.tokenId
+        );
+        if (rawToken) {
+            rawToken.x = previewToken.x;
+            rawToken.y = previewToken.y;
+        }
+
         // Новый токен, которого ещё нет в эфире, не добавляем
         if (!programToken) return;
 
@@ -918,13 +1220,42 @@ function pushLiveSceneEdit(edit, previewScene) {
         const programToken = programTokens.find(
             (token) => token && token.id === edit.tokenId
         );
+
+        const rawToken = programRawTokens.find(
+            (token) => token && token.id === edit.tokenId
+        );
+        if (rawToken) {
+            rawToken.showRange = Boolean(edit.showRange);
+        }
+
         // Новый токен появится в эфире только после «На стол»
         if (!programToken) return;
 
         programToken.showRange = Boolean(edit.showRange);
+
         // Настройка относится к выбранному токену — игроки
         // сразу показывают (или скрывают) его радиус
         nextFocus = edit.tokenId;
+    } else if (edit.type === "token-visible") {
+        // «Скрыть/Показать игрокам» для сцены, которая уже на столе
+        const programTokens = Array.isArray(nextScene.tokens)
+            ? nextScene.tokens
+            : [];
+        const programToken = programTokens.find(
+            (token) => token && token.id === edit.tokenId
+        );
+
+        const rawToken = programRawTokens.find(
+            (token) => token && token.id === edit.tokenId
+        );
+        if (rawToken) {
+            rawToken.visible = Boolean(edit.visible);
+        }
+
+        // Новый токен появится в эфире только после «На стол»
+        if (!programToken) return;
+
+        programToken.visible = Boolean(edit.visible);
     } else {
         return;
     }
@@ -1037,6 +1368,31 @@ function goLive() {
     nextState.drawings = pruneDrawings(nextState.drawings);
     nextState.pings = prunePings(nextState.pings);
 
+    // В эфир и в файл сцены уходят разные вещи: в состояние игроков —
+    // уже resolved-токены (без потерянных ссылок), в файл — сырые ref.
+    programRawTokens = structuredClone(
+        previewState.sceneData ? getTokens(previewState.sceneData) : []
+    );
+    if (previewState.sceneData) {
+        nextState.sceneData = structuredClone(
+            resolveSceneTokens(
+                previewState.sceneData,
+                previewState.campaign,
+                { forPlayers: true }
+            )
+        );
+    } else {
+        nextState.sceneData = null;
+    }
+
+    // Если выбранный токен потерян или не попал в эфир — фокус сбрасываем
+    if (nextState.focusTokenId) {
+        const hasFocus = getTokens(nextState.sceneData).some(
+            (token) => token && token.id === nextState.focusTokenId
+        );
+        if (!hasFocus) nextState.focusTokenId = null;
+    }
+
     // При выводе на стол речь всегда выключена
     if (nextState.dialogue) {
         nextState.dialogue.talking = false;
@@ -1047,9 +1403,6 @@ function goLive() {
     nextState.music = musicForGoLive();
 
     programState = nextState;
-    programBattleToken = nextState.battle
-        ? battleSelectionToken
-        : null;
     programTakenOver = true;
 
     masterMusicPlayer.setState(programState.music);
@@ -1143,6 +1496,10 @@ function updateDialogueCaption() {
 function setPreviewMode(mode) {
     if (!MODES.includes(mode)) return;
 
+    if (mode !== "map") {
+        cancelAttackTargeting();
+    }
+
     // «Чёрный экран» — аварийная кнопка: уходит на стол всегда,
     // независимо от переключателя «Сразу на стол».
     updatePreview({ ...previewState, mode }, { auto: mode !== "blank" });
@@ -1171,12 +1528,12 @@ function updateEditorVisibility() {
         dragState = null;
     }
 
-    if (!showMapEditor && mapView) {
-        mapView.setWallPreview(null);
+    if (!showMapEditor) {
+        cancelAttackTargeting();
     }
 
-    if (!showBattleEditor) {
-        closeBattleAddForm();
+    if (!showMapEditor && mapView) {
+        mapView.setWallPreview(null);
     }
 
     if (showMapEditor && mapView) {
@@ -1196,7 +1553,6 @@ function renderPreviewUi() {
     syncEditorForm();
     renderNpcList();
     updateDialogueControls();
-    renderBattleList();
     renderBattleEditor();
     renderMusicTab();
 }
@@ -1251,16 +1607,6 @@ function npcsUrl(campaignId) {
 
 function npcUrl(campaignId, npcId) {
     return `${npcsUrl(campaignId)}/${encodeURIComponent(npcId)}`;
-}
-
-function encountersUrl(campaignId) {
-    return `${campaignUrl(campaignId)}/encounters`;
-}
-
-function encounterUrl(campaignId, encounterId) {
-    return `${encountersUrl(campaignId)}/${encodeURIComponent(
-        encounterId
-    )}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1368,8 +1714,6 @@ function updateCampaignControls() {
     const hasCampaign = Boolean(currentCampaignId);
     newSceneBtn.disabled = !hasCampaign;
     newNpcBtn.disabled = !hasCampaign;
-    newBattleBtn.disabled = !hasCampaign;
-    quickBattleBtn.disabled = !hasCampaign;
 }
 
 async function loadSceneInfo(campaignId, sceneIds) {
@@ -1394,7 +1738,7 @@ async function loadFileLists() {
         musicFiles = [];
         renderFileSelects();
         refreshNpcFormFiles();
-        refreshBattleAddFormFiles();
+        setBattleMusicFiles([]);
         renderMusicUi();
         return;
     }
@@ -1427,7 +1771,7 @@ async function loadFileLists() {
 
     renderFileSelects();
     refreshNpcFormFiles();
-    refreshBattleAddFormFiles();
+    setBattleMusicFiles(musicFiles);
     renderMusicUi();
 
     // Файлы могли появиться — пробуем загрузить картинки ещё раз
@@ -1498,7 +1842,7 @@ function buildSceneData(raw, image) {
 
 async function selectCampaign(campaignId, sceneToOpen = null, options = {}) {
     await flushPendingSave();
-    await flushPendingBattleSave();
+    await flushBattleSave();
 
     let campaign;
     try {
@@ -1512,21 +1856,25 @@ async function selectCampaign(campaignId, sceneToOpen = null, options = {}) {
     currentCampaign = campaign;
     campaignSelect.value = campaignId;
 
+    // Активные игроки и NPC — отдельная вкладка колоды
+    setActorsCampaign(
+        campaignId,
+        typeof campaign.name === "string"
+            ? campaign.name
+            : campaignId
+    );
+
     currentMapImage = null;
     selectedTokenId = null;
+    closeTokenMenu();
+    cancelAttackTargeting();
+    clearBattleLiveTimer();
     mapFiles = [];
     tokenFiles = [];
     npcFiles = [];
     musicFiles = [];
-    encounters = [];
-    currentEncounterId = null;
-    isQuickBattle = false;
-    currentEncounterRaw = null;
-    battleSelectionToken += 1;
     dragState = null;
     closeNpcForm();
-    closeBattleAddForm();
-    resetBattleSaveState("none");
     resetWallEditorState();
     resetFogEditorState();
     resetDrawingEditorState();
@@ -1559,10 +1907,13 @@ async function selectCampaign(campaignId, sceneToOpen = null, options = {}) {
     currentScenes = [];
     renderSceneList();
     renderNpcList();
-    renderBattleList();
     updateCampaignControls();
 
-    await Promise.all([loadFileLists(), loadEncounterList()]);
+    await Promise.all([
+        loadFileLists(),
+        setBattleCampaign(campaignId),
+    ]);
+    updateBattleIndicator();
 
     const sceneIds = Array.isArray(currentCampaign.scenes)
         ? currentCampaign.scenes
@@ -1616,6 +1967,8 @@ async function openScene(sceneId, { auto = true } = {}) {
     if (!currentCampaignId) return;
 
     await flushPendingSave();
+    cancelAttackTargeting();
+    closeTokenMenu();
     resetWallEditorState();
     resetFogEditorState();
     resetDrawingEditorState();
@@ -1634,6 +1987,7 @@ async function openScene(sceneId, { auto = true } = {}) {
 
     currentMapImage = image;
     selectedTokenId = null;
+    closeTokenMenu();
     fitMasterView(image);
 
     const sceneData = buildSceneData(raw, image);
@@ -1649,6 +2003,11 @@ async function openScene(sceneId, { auto = true } = {}) {
     const pings = onAirSameScene
         ? structuredClone(prunePings(programState.pings))
         : [];
+
+    // Сырые ссылки эфирной сцены нужны для живого обновления токенов
+    if (onAirSameScene) {
+        programRawTokens = structuredClone(getTokens(sceneData));
+    }
 
     updatePreview(
         {
@@ -2011,1023 +2370,311 @@ async function deleteNpc(npc) {
 }
 
 // ---------------------------------------------------------------------------
-// Бои: файлы, состояние и автосохранение
+// Бой: сессия поверх актёров и её связь с предпросмотром/эфиром
 // ---------------------------------------------------------------------------
 
-function setBattleSaveStatus(status) {
-    const labels = {
-        saved: "сохранено",
-        saving: "сохраняется",
-        error: "ошибка сохранения",
-        quick: "не сохранено",
-        none: "нет боя",
-    };
+function battleMusicTrack() {
+    const session = getBattleSession();
+    return session && typeof session.music === "string" && session.music
+        ? session.music
+        : null;
+}
 
-    battleSaveIndicator.textContent = labels[status] || labels.none;
-    battleSaveIndicator.className = "battle-save-indicator";
+// Включить музыку боя по правилам плеера: уже играющий трек
+// не перезапускается, музыка без привязки не останавливается.
+function playBattleMusic() {
+    const track = battleMusicTrack();
+    if (!track) return;
+    playMusicTrack(track);
+}
 
-    if (status === "saving") {
-        battleSaveIndicator.classList.add("saving");
-    } else if (status === "error") {
-        battleSaveIndicator.classList.add("error");
-    } else if (status === "quick") {
-        battleSaveIndicator.classList.add("quick");
+function updateBattleIndicator() {
+    if (!battleIndicator) return;
+
+    const active = isBattleActive();
+    const battle = getResolvedBattle();
+    const count =
+        battle && Array.isArray(battle.combatants)
+            ? battle.combatants.length
+            : 0;
+
+    battleIndicator.hidden = !active;
+    if (battleIndicatorCount) {
+        battleIndicatorCount.textContent = String(count);
+    }
+    if (toBattleBtn) {
+        toBattleBtn.classList.toggle("active", active);
+        toBattleBtn.title = active
+            ? "Вернуть стол в режим боя"
+            : "Бой не идёт";
     }
 }
 
-function resetBattleSaveState(status = "none") {
-    if (battleSaveTimer !== null) {
-        clearTimeout(battleSaveTimer);
-        battleSaveTimer = null;
+function clearBattleLiveTimer() {
+    if (battleLiveTimer !== null) {
+        window.clearTimeout(battleLiveTimer);
+        battleLiveTimer = null;
     }
-
-    battlePendingRevision = 0;
-    battleSavedRevision = 0;
-    setBattleSaveStatus(status);
 }
 
-function battleOnAirSame() {
-    if (
-        programState.mode !== "battle" ||
-        !programState.battle ||
-        !previewState.battle
-    ) {
-        return false;
-    }
-
-    const programId = programState.battle.id ?? null;
-    const previewId = previewState.battle.id ?? null;
-
-    if (previewId !== null && programId === previewId) {
-        return true;
-    }
-
-    // Для быстрого боя id нет — совпадением считается только то,
-    // что бой не менялся с последнего «На стол»
-    if (previewId === null && programId === null) {
-        return battleSelectionToken === programBattleToken;
-    }
-
-    return false;
-}
-
-// Живые изменения HP / видимости / «мёртв».
-// Добавляем/убираем только поля у уже существующих на столе участников.
-function pushLiveBattleUpdates(updates) {
-    if (!battleOnAirSame() || !Array.isArray(updates) || !updates.length) {
-        return;
-    }
-
-    const byId = new Map(
-        updates.map((update) => [update.id, update.fields])
+function battleLiveAllowed() {
+    return Boolean(
+        programState.mode === "battle" &&
+            currentCampaignId &&
+            programState.campaign === currentCampaignId &&
+            isBattleActive()
     );
+}
 
-    const programCombatants = Array.isArray(
-        programState.battle.combatants
-    )
-        ? programState.battle.combatants
-        : [];
+function sendLiveBattleNow() {
+    if (!battleLiveAllowed()) return;
 
-    let changed = false;
-
-    const nextCombatants = programCombatants.map((combatant) => {
-        if (!combatant || !byId.has(combatant.id)) {
-            return combatant;
-        }
-        changed = true;
-        return {
-            ...combatant,
-            ...byId.get(combatant.id),
-        };
-    });
-
-    if (!changed) return;
+    const resolved = getResolvedBattle();
+    if (!resolved) return;
 
     programState = {
         ...programState,
-        battle: {
-            ...programState.battle,
-            combatants: nextCombatants,
-        },
+        battle: structuredClone(resolved),
     };
     programTakenOver = true;
+    lastBattleLiveSendAt = Date.now();
     socket.sendState(programState);
 }
 
-function buildEncounterPayload() {
-    const battle = previewState.battle;
-    const base =
-        currentEncounterRaw && typeof currentEncounterRaw === "object"
-            ? currentEncounterRaw
-            : {};
+// Не чаще одного сообщения в 100 мс.
+function scheduleLiveBattleSend() {
+    if (!battleLiveAllowed()) return;
 
-    return {
-        ...base,
-        version: base.version ?? 1,
-        name: battle ? battle.name : base.name || "",
-        combatants: battle
-            ? structuredClone(battle.combatants || [])
-            : [],
-        music:
-            battle && typeof battle.music === "string" && battle.music
-                ? battle.music
-                : null,
-    };
-}
-
-function markBattleChanged() {
-    if (!previewState.battle) return;
-
-    if (isQuickBattle || !currentEncounterId) {
-        setBattleSaveStatus("quick");
-        return;
-    }
-
-    battlePendingRevision += 1;
-    setBattleSaveStatus("saving");
-
-    if (battleSaveTimer !== null) {
-        clearTimeout(battleSaveTimer);
-    }
-    battleSaveTimer = setTimeout(() => {
-        battleSaveTimer = null;
-        enqueueBattleSave();
-    }, SAVE_DELAY_MS);
-}
-
-function enqueueBattleSave() {
-    const campaignId = currentCampaignId;
-    const encounterId = currentEncounterId;
-
-    if (
-        !campaignId ||
-        !encounterId ||
-        isQuickBattle ||
-        !previewState.battle
-    ) {
-        return battleSaveChain;
-    }
-
-    const revision = battlePendingRevision;
-    const payload = buildEncounterPayload();
-
-    battleSaveChain = battleSaveChain.then(async () => {
-        try {
-            await fetchJson(
-                encounterUrl(campaignId, encounterId),
-                {
-                    method: "PUT",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify(payload),
-                }
-            );
-
-            battleSavedRevision = Math.max(
-                battleSavedRevision,
-                revision
-            );
-            if (battleSavedRevision >= battlePendingRevision) {
-                setBattleSaveStatus("saved");
-            }
-        } catch (error) {
-            console.error("Не удалось сохранить бой:", error);
-            setBattleSaveStatus("error");
-        }
-    });
-
-    return battleSaveChain;
-}
-
-async function flushPendingBattleSave() {
-    if (battleSaveTimer !== null) {
-        clearTimeout(battleSaveTimer);
-        battleSaveTimer = null;
-        enqueueBattleSave();
-    }
-    await battleSaveChain;
-}
-
-async function loadEncounterList() {
-    if (!currentCampaignId) {
-        encounters = [];
-        renderBattleList();
-        return;
-    }
-
-    const campaignId = currentCampaignId;
-
-    try {
-        const data = await fetchJson(encountersUrl(campaignId));
-        if (currentCampaignId !== campaignId) return;
-        encounters = Array.isArray(data) ? data : [];
-    } catch (error) {
-        console.error("Не удалось загрузить список боёв:", error);
-        if (currentCampaignId === campaignId) {
-            encounters = [];
-        }
-    }
-
-    renderBattleList();
-}
-
-function renderBattleList() {
-    battleListEl.innerHTML = "";
-
-    if (!currentCampaignId) {
-        const empty = document.createElement("div");
-        empty.className = "battle-empty";
-        empty.textContent = "кампания не выбрана";
-        battleListEl.appendChild(empty);
-        return;
-    }
-
-    if (encounters.length === 0) {
-        const empty = document.createElement("div");
-        empty.className = "battle-empty";
-        empty.textContent = "боёв пока нет";
-        battleListEl.appendChild(empty);
-        return;
-    }
-
-    for (const encounter of encounters) {
-        const row = document.createElement("div");
-        row.className = "battle-row";
-        if (encounter.id === currentEncounterId) {
-            row.classList.add("active");
-        }
-
-        const selectButton = document.createElement("button");
-        selectButton.type = "button";
-        selectButton.className = "battle-select";
-        selectButton.textContent = encounter.name || encounter.id;
-        selectButton.title = encounter.name || encounter.id;
-        selectButton.addEventListener("click", () => {
-            void loadBattleEncounter(encounter.id);
-        });
-        row.appendChild(selectButton);
-
-        const deleteButton = document.createElement("button");
-        deleteButton.type = "button";
-        deleteButton.className = "token-action";
-        deleteButton.textContent = "удалить";
-        deleteButton.addEventListener("click", () => {
-            void deleteBattleEncounter(encounter);
-        });
-        row.appendChild(deleteButton);
-
-        battleListEl.appendChild(row);
-    }
-}
-
-function normalizeBattle(raw) {
-    return {
-        id:
-            raw && typeof raw.id === "string" && raw.id
-                ? raw.id
-                : null,
-        name: raw && typeof raw.name === "string" ? raw.name : "",
-        combatants:
-            raw && Array.isArray(raw.combatants)
-                ? structuredClone(raw.combatants)
-                : [],
-        music:
-            raw && typeof raw.music === "string" && raw.music
-                ? raw.music
-                : null,
-    };
-}
-
-async function loadBattleEncounter(encounterId) {
-    if (!currentCampaignId) return;
-
-    await flushPendingBattleSave();
-
-    let raw;
-    try {
-        raw = await fetchJson(
-            encounterUrl(currentCampaignId, encounterId)
-        );
-    } catch (error) {
-        console.error("Не удалось открыть бой:", error);
-        alert(`Не удалось открыть бой: ${error.message}`);
-        return;
-    }
-
-    currentEncounterId = encounterId;
-    isQuickBattle = false;
-    currentEncounterRaw = structuredClone(raw);
-    battleSelectionToken += 1;
-
-    const battle = normalizeBattle(raw);
-    battle.id = encounterId;
-    if (!battle.name) {
-        battle.name = encounterId;
-    }
-
-    closeBattleAddForm();
-    resetBattleSaveState("saved");
-
-    updatePreview(
-        {
-            ...previewState,
-            mode: "battle",
-            battle,
-        },
-        { auto: true }
+    const now = Date.now();
+    const wait = Math.max(
+        0,
+        BATTLE_LIVE_INTERVAL_MS - (now - lastBattleLiveSendAt)
     );
 
-    renderBattleList();
-}
-
-async function startQuickBattle() {
-    if (!currentCampaignId) return;
-
-    await flushPendingBattleSave();
-
-    currentEncounterId = null;
-    isQuickBattle = true;
-    currentEncounterRaw = {
-        version: 1,
-        name: "Быстрый бой",
-        combatants: [],
-        music: null,
-    };
-    battleSelectionToken += 1;
-
-    const battle = {
-        id: null,
-        name: "Быстрый бой",
-        combatants: [],
-        music: null,
-    };
-
-    closeBattleAddForm();
-    resetBattleSaveState("quick");
-
-    updatePreview(
-        {
-            ...previewState,
-            mode: "battle",
-            battle,
-        },
-        { auto: true }
-    );
-
-    renderBattleList();
-}
-
-async function createBattleEncounter() {
-    if (!currentCampaignId) return;
-
-    const name = prompt("Название боя");
-    if (name === null) return;
-
-    const trimmed = name.trim();
-    if (!trimmed) return;
-
-    try {
-        await flushPendingBattleSave();
-
-        const created = await postJson(
-            encountersUrl(currentCampaignId),
-            { name: trimmed }
-        );
-
-        await loadEncounterList();
-        await loadBattleEncounter(created.id);
-    } catch (error) {
-        console.error("Не удалось создать бой:", error);
-        alert(`Не удалось создать бой: ${error.message}`);
-    }
-}
-
-async function deleteBattleEncounter(encounter) {
-    if (!currentCampaignId || !encounter || !encounter.id) return;
-
-    if (!confirm(`Удалить бой «${encounter.name || encounter.id}»?`)) {
+    if (wait === 0) {
+        clearBattleLiveTimer();
+        sendLiveBattleNow();
         return;
     }
 
-    try {
-        if (currentEncounterId === encounter.id) {
-            await flushPendingBattleSave();
-        }
+    if (battleLiveTimer !== null) return;
 
-        await fetchJson(
-            encounterUrl(currentCampaignId, encounter.id),
-            { method: "DELETE" }
-        );
-
-        if (currentEncounterId === encounter.id) {
-            currentEncounterId = null;
-            isQuickBattle = false;
-            currentEncounterRaw = null;
-            battleSelectionToken += 1;
-
-            previewState = { ...previewState, battle: null };
-            postPreviewToCue();
-            closeBattleAddForm();
-            resetBattleSaveState("none");
-            renderBattleEditor();
-        }
-
-        await loadEncounterList();
-    } catch (error) {
-        console.error("Не удалось удалить бой:", error);
-        alert(`Не удалось удалить бой: ${error.message}`);
-    }
+    battleLiveTimer = window.setTimeout(() => {
+        battleLiveTimer = null;
+        sendLiveBattleNow();
+    }, wait);
 }
 
-async function saveQuickBattleAs() {
-    if (
-        !currentCampaignId ||
-        !isQuickBattle ||
-        !previewState.battle
-    ) {
-        return;
-    }
+// Пересобранный бой: обновляем cue и, если стол в бою, шлём изменения.
+function handleBattleChanged(resolved) {
+    const nextBattle = isBattleActive() ? resolved : null;
 
-    const name = prompt(
-        "Название боя",
-        previewState.battle.name || "Бой"
-    );
-    if (name === null) return;
-
-    const trimmed = name.trim();
-    if (!trimmed) return;
-
-    const campaignId = currentCampaignId;
-    let createdId = null;
-
-    try {
-        const created = await postJson(encountersUrl(campaignId), {
-            name: trimmed,
-        });
-        createdId = created.id;
-
-        const payload = {
-            version: 1,
-            name: trimmed,
-            combatants: structuredClone(
-                previewState.battle.combatants || []
-            ),
-            music:
-                typeof previewState.battle.music === "string"
-                    ? previewState.battle.music
-                    : null,
-        };
-
-        await fetchJson(encounterUrl(campaignId, createdId), {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
-        });
-
-        currentEncounterId = createdId;
-        isQuickBattle = false;
-        currentEncounterRaw = structuredClone(payload);
-        battleSelectionToken += 1;
-
+    if (previewState.campaign === currentCampaignId) {
         previewState = {
             ...previewState,
-            battle: {
-                ...previewState.battle,
-                id: createdId,
-                name: trimmed,
-                music: payload.music,
-            },
+            battle: nextBattle ? structuredClone(nextBattle) : null,
         };
+        if (previewState.mode === "battle") {
+            postPreviewToCue();
+        }
+    }
+
+    updateBattleIndicator();
+
+    if (programState.mode === "battle") {
+        scheduleLiveBattleSend();
+    }
+}
+
+// Добавили участников (карточка, модалка, атака, перетаскивание):
+// показываем бой в предпросмотре и при необходимости сразу на столе.
+function handleBattleParticipantsAdded(resolved) {
+    if (!resolved) return;
+
+    if (previewState.campaign === currentCampaignId) {
+        previewState = {
+            ...previewState,
+            mode: "battle",
+            battle: structuredClone(resolved),
+        };
+        persistPreview();
+        renderPreviewUi();
         postPreviewToCue();
+    }
 
-        resetBattleSaveState("saved");
-        renderBattleEditor();
-        await loadEncounterList();
-    } catch (error) {
-        console.error("Не удалось сохранить быстрый бой:", error);
+    const canGoLive =
+        isPreviewSceneOnAir() &&
+        (programState.mode === "map" ||
+            programState.mode === "battle");
 
-        if (createdId) {
-            try {
-                await fetchJson(
-                    encounterUrl(campaignId, createdId),
-                    { method: "DELETE" }
-                );
-            } catch {
-                // Не удалось убрать пустой файл — не мешаем пользователю
-            }
-        }
-
-        alert(`Не удалось сохранить бой: ${error.message}`);
+    if (canGoLive) {
+        activateBattleLive(resolved);
+    } else if (programState.mode === "battle") {
+        scheduleLiveBattleSend();
     }
 }
 
-// ---------------------------------------------------------------------------
-// Редактор боя
-// ---------------------------------------------------------------------------
+function activateBattleLive(resolved) {
+    if (!resolved) return;
 
-function renderBattleEditor() {
-    const battle = previewState.battle;
-    const combatants =
-        battle && Array.isArray(battle.combatants)
-            ? battle.combatants
-            : [];
-
-    battleEditorName.textContent = battle
-        ? battle.name || "бой"
-        : "нет боя";
-
-    battleAddOpenBtn.disabled = !battle;
-    battleSaveAsBtn.hidden = !(battle && isQuickBattle);
-
-    renderBattleMusicSelect();
-
-    const heroes = combatants.filter(
-        (combatant) =>
-            combatant && combatant.side !== "enemies"
-    );
-    const enemies = combatants.filter(
-        (combatant) =>
-            combatant && combatant.side === "enemies"
-    );
-
-    const allHpShown =
-        enemies.length > 0 &&
-        enemies.every((combatant) => Boolean(combatant.showHp));
-    const allAcShown =
-        enemies.length > 0 &&
-        enemies.every((combatant) => Boolean(combatant.showAc));
-
-    enemiesHpToggle.disabled = enemies.length === 0;
-    enemiesAcToggle.disabled = enemies.length === 0;
-
-    enemiesHpToggle.textContent = allHpShown
-        ? "скрыть HP врагам"
-        : "показать HP врагам";
-    enemiesAcToggle.textContent = allAcShown
-        ? "скрыть AC врагам"
-        : "показать AC врагам";
-
-    battleHeroesList.innerHTML = "";
-    battleEnemiesList.innerHTML = "";
-
-    if (!battle) {
-        setBattleSaveStatus("none");
-        closeBattleAddForm();
-
-        const heroesEmpty = document.createElement("div");
-        heroesEmpty.className = "battle-editor-empty";
-        heroesEmpty.textContent = "нет боя";
-        battleHeroesList.appendChild(heroesEmpty);
-
-        const enemiesEmpty = document.createElement("div");
-        enemiesEmpty.className = "battle-editor-empty";
-        enemiesEmpty.textContent = "нет боя";
-        battleEnemiesList.appendChild(enemiesEmpty);
-        return;
-    }
-
-    if (isQuickBattle) {
-        setBattleSaveStatus("quick");
-    }
-
-    if (heroes.length === 0) {
-        const empty = document.createElement("div");
-        empty.className = "battle-editor-empty";
-        empty.textContent = "героев нет";
-        battleHeroesList.appendChild(empty);
-    } else {
-        for (const combatant of heroes) {
-            battleHeroesList.appendChild(
-                createBattleEditorRow(combatant)
-            );
-        }
-    }
-
-    if (enemies.length === 0) {
-        const empty = document.createElement("div");
-        empty.className = "battle-editor-empty";
-        empty.textContent = "врагов нет";
-        battleEnemiesList.appendChild(empty);
-    } else {
-        for (const combatant of enemies) {
-            battleEnemiesList.appendChild(
-                createBattleEditorRow(combatant)
-            );
-        }
-    }
-}
-
-function createBattleEditorRow(combatant) {
-    const row = document.createElement("div");
-    row.className = "battle-editor-row";
-
-    const top = document.createElement("div");
-    top.className = "battle-row-top";
-
-    const imageUrl = assetUrl(currentCampaignId, combatant.image);
-    if (imageUrl) {
-        const thumb = document.createElement("img");
-        thumb.className = "battle-row-thumb";
-        thumb.src = imageUrl;
-        thumb.alt = "";
-        thumb.loading = "lazy";
-        top.appendChild(thumb);
-    } else {
-        const thumb = document.createElement("div");
-        thumb.className = "battle-row-thumb";
-        top.appendChild(thumb);
-    }
-
-    const name = document.createElement("span");
-    name.className = "battle-row-name";
-    name.textContent = combatant.name || "без имени";
-    name.title = combatant.name || "без имени";
-    top.appendChild(name);
-
-    const deadButton = document.createElement("button");
-    deadButton.type = "button";
-    deadButton.className = "token-action battle-row-dead";
-    if (combatant.dead) {
-        deadButton.classList.add("dead");
-    }
-    deadButton.textContent = combatant.dead ? "жив" : "мёртв";
-    deadButton.title = combatant.dead
-        ? "Вернуть в бой"
-        : "Считать мёртвым";
-    deadButton.addEventListener("click", () => {
-        setCombatantField(
-            combatant.id,
-            "dead",
-            !Boolean(combatant.dead)
-        );
-    });
-    top.appendChild(deadButton);
-
-    const deleteButton = document.createElement("button");
-    deleteButton.type = "button";
-    deleteButton.className = "token-action";
-    deleteButton.textContent = "×";
-    deleteButton.title = "Удалить участника";
-    deleteButton.addEventListener("click", () => {
-        deleteCombatant(combatant.id);
-    });
-    top.appendChild(deleteButton);
-
-    row.appendChild(top);
-
-    const hpLine = document.createElement("div");
-    hpLine.className = "battle-row-hp";
-
-    for (const [delta, label] of [
-        [-5, "−5"],
-        [-1, "−1"],
-        [1, "+1"],
-        [5, "+5"],
-    ]) {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "battle-hp-change";
-        button.textContent = label;
-        button.addEventListener("click", () => {
-            changeCombatantHp(combatant.id, delta);
-        });
-        hpLine.appendChild(button);
-
-        if (delta === -1) {
-            const hpValue = document.createElement("span");
-            hpValue.className = "battle-hp-value";
-            hpValue.textContent = `${Number(combatant.hp) || 0}/${
-                Number(combatant.hpMax) || 0
-            }`;
-            hpLine.appendChild(hpValue);
-        }
-    }
-
-    const deltaInput = document.createElement("input");
-    deltaInput.className = "battle-hp-delta";
-    deltaInput.type = "number";
-    deltaInput.step = "1";
-    deltaInput.placeholder = "±N";
-    hpLine.appendChild(deltaInput);
-
-    const applyButton = document.createElement("button");
-    applyButton.type = "button";
-    applyButton.className = "battle-hp-apply";
-    applyButton.textContent = "изм.";
-    const applyDelta = () => {
-        const value = Number(deltaInput.value);
-        if (!Number.isFinite(value) || value === 0) return;
-        changeCombatantHp(combatant.id, value);
+    programState = {
+        ...programState,
+        mode: "battle",
+        battle: structuredClone(resolved),
     };
-    applyButton.addEventListener("click", applyDelta);
-    deltaInput.addEventListener("keydown", (event) => {
-        if (event.key !== "Enter") return;
-        event.preventDefault();
-        applyDelta();
-    });
-    hpLine.appendChild(applyButton);
-
-    row.appendChild(hpLine);
-
-    const toggles = document.createElement("div");
-    toggles.className = "battle-row-toggles";
-
-    const hpLabel = document.createElement("label");
-    const hpCheckbox = document.createElement("input");
-    hpCheckbox.type = "checkbox";
-    hpCheckbox.checked = Boolean(combatant.showHp);
-    hpCheckbox.title = "Показывать HP игрокам";
-    hpCheckbox.addEventListener("change", () => {
-        setCombatantField(
-            combatant.id,
-            "showHp",
-            hpCheckbox.checked
-        );
-    });
-    hpLabel.append(
-        hpCheckbox,
-        document.createTextNode("показывать HP")
-    );
-    toggles.appendChild(hpLabel);
-
-    const acLabel = document.createElement("label");
-    const acCheckbox = document.createElement("input");
-    acCheckbox.type = "checkbox";
-    acCheckbox.checked = Boolean(combatant.showAc);
-    acCheckbox.title = "Показывать AC игрокам";
-    acCheckbox.addEventListener("change", () => {
-        setCombatantField(
-            combatant.id,
-            "showAc",
-            acCheckbox.checked
-        );
-    });
-    acLabel.append(
-        acCheckbox,
-        document.createTextNode("показывать AC")
-    );
-    toggles.appendChild(acLabel);
-
-    const acValue = document.createElement("span");
-    acValue.className = "battle-row-ac";
-    acValue.textContent = `AC ${Number(combatant.ac) || 0}`;
-    toggles.appendChild(acValue);
-
-    row.appendChild(toggles);
-    return row;
+    programTakenOver = true;
+    lastBattleLiveSendAt = Date.now();
+    socket.sendState(programState);
+    updateProgramLabel();
+    playBattleMusic();
 }
 
-function changeCombatantHp(combatantId, delta) {
-    const battle = previewState.battle;
-    if (!battle || !Array.isArray(battle.combatants)) return;
+// «Конец боя»: сессия уже пустая, стол возвращается на карту.
+function handleBattleEnded() {
+    clearBattleLiveTimer();
+    updateBattleIndicator();
 
-    const index = battle.combatants.findIndex(
-        (combatant) => combatant && combatant.id === combatantId
-    );
-    if (index === -1) return;
+    if (previewState.campaign === currentCampaignId) {
+        previewState = { ...previewState, battle: null };
+        postPreviewToCue();
+        renderPreviewUi();
+    }
 
-    const combatant = battle.combatants[index];
-    const hpMax = Math.max(
-        0,
-        Math.round(Number(combatant.hpMax) || 0)
-    );
-    const currentHp = Math.min(
-        Math.max(
-            Math.round(Number(combatant.hp) || 0),
-            0
-        ),
-        hpMax
-    );
-    const nextHp = Math.min(
-        Math.max(currentHp + Math.round(delta), 0),
-        hpMax
-    );
-
-    if (nextHp === currentHp) return;
-
-    const nextBattle = structuredClone(battle);
-    nextBattle.combatants[index].hp = nextHp;
-
-    updateBattlePreview(nextBattle, {
-        liveUpdates: [
-            { id: combatantId, fields: { hp: nextHp } },
-        ],
-    });
+    if (programState.mode === "battle") {
+        programState = { ...programState, mode: "map" };
+        programTakenOver = true;
+        socket.sendState(programState);
+        updateProgramLabel();
+    }
 }
 
-function setCombatantField(combatantId, field, value) {
-    const battle = previewState.battle;
-    if (!battle || !Array.isArray(battle.combatants)) return;
-
-    const index = battle.combatants.findIndex(
-        (combatant) => combatant && combatant.id === combatantId
-    );
-    if (index === -1) return;
-
-    const current = battle.combatants[index];
-    if (Boolean(current[field]) === Boolean(value)) return;
-
-    const nextBattle = structuredClone(battle);
-    nextBattle.combatants[index][field] = Boolean(value);
-
-    updateBattlePreview(nextBattle, {
-        liveUpdates: [
-            {
-                id: combatantId,
-                fields: { [field]: Boolean(value) },
-            },
-        ],
-    });
+// Смена музыки боя в редакторе — сразу играем, если стол в бою.
+function handleBattleMusicChanged(track) {
+    if (!track) return;
+    if (programState.mode !== "battle") return;
+    if (programState.campaign !== currentCampaignId) return;
+    playMusicTrack(track);
 }
 
-function toggleEnemiesField(field) {
-    const battle = previewState.battle;
-    if (!battle || !Array.isArray(battle.combatants)) return;
+// NPC-токены текущей сцены для модалки «Бой» (по одному на экземпляр).
+function getSceneEnemyTokens() {
+    const scene = previewState.sceneData;
+    if (!scene) return [];
 
-    const enemies = battle.combatants.filter(
-        (combatant) =>
-            combatant && combatant.side === "enemies"
-    );
-    if (enemies.length === 0) return;
-
-    const target = !enemies.every((combatant) =>
-        Boolean(combatant[field])
+    const resolved = getResolvedPreviewScene();
+    const resolvedById = new Map(
+        getTokens(resolved)
+            .filter((token) => token && token.id)
+            .map((token) => [token.id, token])
     );
 
-    const nextBattle = structuredClone(battle);
-    const updates = [];
+    const seen = new Set();
+    const result = [];
 
-    for (const combatant of nextBattle.combatants) {
-        if (!combatant || combatant.side !== "enemies") continue;
-        if (Boolean(combatant[field]) === target) continue;
+    for (const rawToken of getTokens(scene)) {
+        if (
+            !rawToken ||
+            !rawToken.ref ||
+            rawToken.ref.type !== "instance"
+        ) {
+            continue;
+        }
+        if (seen.has(rawToken.ref.id)) continue;
 
-        combatant[field] = target;
-        updates.push({
-            id: combatant.id,
-            fields: { [field]: target },
+        const token = resolvedById.get(rawToken.id);
+        if (!token || token.lost) continue;
+
+        seen.add(rawToken.ref.id);
+        result.push({
+            ref: { type: "instance", id: rawToken.ref.id },
+            tokenId: rawToken.id,
+            name: token.name || rawToken.ref.id,
+            image: token.image || null,
+            dead: Boolean(token.dead),
         });
     }
 
-    if (updates.length === 0) return;
-
-    updateBattlePreview(nextBattle, { liveUpdates: updates });
+    result.sort((a, b) =>
+        String(a.name).localeCompare(String(b.name), "ru")
+    );
+    return result;
 }
 
-function deleteCombatant(combatantId) {
-    const battle = previewState.battle;
-    if (!battle || !Array.isArray(battle.combatants)) return;
+function openBattleModalForToken(rawToken) {
+    if (!rawToken || !rawToken.ref) return;
 
-    const nextBattle = structuredClone(battle);
-    const before = nextBattle.combatants.length;
-    nextBattle.combatants = nextBattle.combatants.filter(
-        (combatant) =>
-            !(combatant && combatant.id === combatantId)
+    openBattleStartModal({
+        sceneId: previewState.scene,
+        clickedTokenId: rawToken.id,
+        clickedRef: {
+            type: rawToken.ref.type,
+            id: rawToken.ref.id,
+        },
+        enemyTokens: getSceneEnemyTokens(),
+    });
+}
+
+// Цели для пункта «Атаковать»: другие токены-ссылки этой сцены.
+function attackTargetIds(rawSourceToken) {
+    const scene = previewState.sceneData;
+    if (!scene || !rawSourceToken) return [];
+
+    const rawById = new Map(
+        getTokens(scene)
+            .filter((token) => token && token.id)
+            .map((token) => [token.id, token])
     );
 
-    if (nextBattle.combatants.length === before) return;
-
-    // Удаление участника на стол мгновенно не уходит —
-    // только после «На стол»
-    updateBattlePreview(nextBattle);
+    const ids = [];
+    for (const token of getTokens(getResolvedPreviewScene())) {
+        if (
+            !token ||
+            !token.id ||
+            token.id === rawSourceToken.id ||
+            token.lost
+        ) {
+            continue;
+        }
+        const raw = rawById.get(token.id);
+        if (!raw || !raw.ref) continue;
+        ids.push(token.id);
+    }
+    return ids;
 }
 
-function updateBattlePreview(nextBattle, { liveUpdates = null } = {}) {
-    if (!previewState.battle) return;
+function beginAttackTargeting(rawToken) {
+    if (!rawToken || !rawToken.ref) return;
 
-    previewState = {
-        ...previewState,
-        battle: nextBattle,
+    activateMapPreview();
+    closeTokenMenu();
+
+    attackTargeting = {
+        sourceTokenId: rawToken.id,
+        sourceRef: {
+            type: rawToken.ref.type,
+            id: rawToken.ref.id,
+        },
+        targetTokenIds: attackTargetIds(rawToken),
     };
 
-    postPreviewToCue();
-
-    if (liveUpdates) {
-        pushLiveBattleUpdates(liveUpdates);
-    }
-
-    renderBattleEditor();
-    markBattleChanged();
-}
-
-function makeCombatantId(combatants) {
-    const used = new Set(
-        combatants.map((combatant) => combatant && combatant.id)
-    );
-    let index = 1;
-    while (used.has(`c${index}`)) {
-        index += 1;
-    }
-    return `c${index}`;
-}
-
-function refreshBattleAddFormFiles() {
-    if (battleAddForm.hidden) return;
-
-    fillNpcSelectOptions(
-        battleAddImage,
-        battleAddImage.value,
-        false
-    );
-}
-
-function updateBattleAddSide() {
-    const isEnemies = battleAddSide.value === "enemies";
-    battleAddCountField.hidden = !isEnemies;
-    if (!isEnemies) {
-        battleAddCount.value = "1";
-    }
-}
-
-function openBattleAddForm() {
-    if (!previewState.battle) return;
-
-    battleAddError.hidden = true;
-    battleAddError.textContent = "";
-
-    battleAddName.value = "";
-    battleAddSide.value = "heroes";
-    battleAddHp.value = "10";
-    battleAddAc.value = "10";
-    battleAddCount.value = "1";
-    updateBattleAddSide();
-
-    fillNpcSelectOptions(
-        battleAddImage,
-        npcFiles.length > 0 ? npcFiles[0].path : "",
-        false
-    );
-
-    battleAddForm.hidden = false;
-    battleAddName.focus();
-}
-
-function closeBattleAddForm() {
-    battleAddForm.hidden = true;
-    battleAddError.hidden = true;
-    battleAddError.textContent = "";
-}
-
-function showBattleAddError(message) {
-    battleAddError.textContent = message;
-    battleAddError.hidden = false;
-}
-
-function submitBattleAdd(event) {
-    event.preventDefault();
-
-    if (!previewState.battle) return;
-
-    const image = battleAddImage.value;
-    if (!image) {
-        showBattleAddError("Выберите картинку");
+    const ids = attackTargeting.targetTokenIds;
+    if (mapView) mapView.setAttackTargets(ids);
+    if (ids.length === 0) {
+        // Целить некуда — сразу выходим из режима
+        cancelAttackTargeting();
         return;
     }
 
-    const name = battleAddName.value.trim();
-    if (!name) {
-        showBattleAddError("Введите имя");
-        return;
-    }
+    editorCanvas.style.cursor = "crosshair";
+}
 
-    const side =
-        battleAddSide.value === "enemies" ? "enemies" : "heroes";
+function cancelAttackTargeting() {
+    if (!attackTargeting) return;
 
-    const hp = Math.max(0, Math.round(Number(battleAddHp.value) || 0));
-    const ac = Math.max(0, Math.round(Number(battleAddAc.value) || 0));
-
-    let count = 1;
-    if (side === "enemies") {
-        count = Math.round(Number(battleAddCount.value) || 1);
-        count = Math.min(Math.max(count, 1), 20);
-    }
-
-    const nextBattle = structuredClone(previewState.battle);
-    nextBattle.combatants = Array.isArray(nextBattle.combatants)
-        ? nextBattle.combatants
-        : [];
-
-    for (let index = 0; index < count; index += 1) {
-        const combatantId = makeCombatantId(nextBattle.combatants);
-        const displayName =
-            count > 1 ? `${name} ${index + 1}` : name;
-
-        nextBattle.combatants.push({
-            id: combatantId,
-            name: displayName,
-            side,
-            image,
-            hp,
-            hpMax: hp,
-            ac,
-            showHp: side === "heroes",
-            showAc: side === "heroes",
-            dead: false,
-        });
-    }
-
-    closeBattleAddForm();
-
-    // Добавление участников на стол мгновенно не уходит
-    updateBattlePreview(nextBattle);
+    attackTargeting = null;
+    if (mapView) mapView.setAttackTargets([]);
+    editorCanvas.style.cursor =
+        mapTool === "tokens" ? "grab" : "crosshair";
 }
 
 // ---------------------------------------------------------------------------
@@ -3119,6 +2766,13 @@ function renderFileSelects() {
     syncEditorEnabled();
 }
 
+function tokenTypeLabel(rawToken) {
+    if (!rawToken || !rawToken.ref) return "свободный";
+    if (rawToken.ref.type === "player") return "игрок";
+    if (rawToken.ref.type === "instance") return "NPC";
+    return "ссылка";
+}
+
 function renderTokenList() {
     updateTokenRangeButton();
     tokenListEl.innerHTML = "";
@@ -3132,8 +2786,8 @@ function renderTokenList() {
         return;
     }
 
-    const tokens = getTokens(scene);
-    if (tokens.length === 0) {
+    const rawTokens = getTokens(scene);
+    if (rawTokens.length === 0) {
         const empty = document.createElement("div");
         empty.className = "token-empty";
         empty.textContent = "токенов нет";
@@ -3141,32 +2795,80 @@ function renderTokenList() {
         return;
     }
 
-    for (const token of tokens) {
+    const resolvedTokens = getTokens(getResolvedPreviewScene());
+    const resolvedById = new Map(
+        resolvedTokens
+            .filter((token) => token && token.id)
+            .map((token) => [token.id, token])
+    );
+
+    for (const token of rawTokens) {
+        if (!token || typeof token !== "object") continue;
+
+        const resolved = resolvedById.get(token.id) || null;
+        const lost = Boolean(resolved && resolved.lost);
+        const dead = Boolean(resolved && resolved.dead);
+        const visible = token.visible !== false;
+
         const row = document.createElement("div");
         row.className = "token-row";
         if (token.id === selectedTokenId) {
             row.classList.add("selected");
         }
+        if (dead) row.classList.add("dead");
+        if (lost) row.classList.add("lost");
 
         const nameButton = document.createElement("button");
         nameButton.type = "button";
         nameButton.className = "token-name";
-        const displayName = token.name || "без имени";
-        nameButton.textContent =
-            token.visible === false
-                ? `${displayName} (скрыт)`
-                : displayName;
-        nameButton.title = `${Number(token.size) || 1} кл · ${
-            Number(token.speed) || 0
-        } фт`;
+
+        const nameText = document.createElement("span");
+        nameText.className = "token-name-text";
+        const displayName = lost
+            ? "потерян"
+            : (resolved && resolved.name) || token.name || "без имени";
+        nameText.textContent = visible
+            ? displayName
+            : `${displayName} (скрыт)`;
+        nameButton.appendChild(nameText);
+
+        // Значок типа — только у токенов-ссылок; свободному токену
+        // оставляем имя без лишней подписи
+        if (token.ref) {
+            const badge = document.createElement("span");
+            badge.className = "token-type-badge";
+            badge.classList.toggle(
+                "player",
+                token.ref.type === "player"
+            );
+            badge.classList.toggle(
+                "npc",
+                token.ref.type === "instance"
+            );
+            badge.textContent = tokenTypeLabel(token);
+            nameButton.appendChild(badge);
+        }
+
+        const size = resolved ? resolved.size : token.size;
+        const speed = resolved ? resolved.speed : token.speed;
+        nameButton.title = lost
+            ? "Ссылка на игрока или NPC не разрешается"
+            : `${displayName} · ${Number(size) || 1} кл · ${
+                  Number(speed) || 0
+              } фт`;
         nameButton.addEventListener("click", () => selectToken(token.id));
         row.appendChild(nameButton);
 
         const visibilityButton = document.createElement("button");
         visibilityButton.type = "button";
         visibilityButton.className = "token-action";
-        visibilityButton.textContent =
-            token.visible === false ? "показать игрокам" : "скрыть игрокам";
+        // Короткие подписи, чтобы длинные имена помещались в узкой панели
+        visibilityButton.textContent = visible
+            ? "скрыть"
+            : "показать";
+        visibilityButton.title = visible
+            ? "Скрыть от игроков"
+            : "Показать игрокам";
         visibilityButton.addEventListener("click", () =>
             toggleTokenVisibility(token.id)
         );
@@ -3175,12 +2877,669 @@ function renderTokenList() {
         const deleteButton = document.createElement("button");
         deleteButton.type = "button";
         deleteButton.className = "token-action";
-        deleteButton.textContent = "удалить";
+        deleteButton.textContent = "убрать";
         deleteButton.addEventListener("click", () => deleteToken(token.id));
         row.appendChild(deleteButton);
 
         tokenListEl.appendChild(row);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Выбранный токен, контекстное меню и быстрые действия
+// ---------------------------------------------------------------------------
+
+function uiEl(tag, className = "", text = null) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== null && text !== undefined) {
+        node.textContent = String(text);
+    }
+    return node;
+}
+
+function getRawTokenById(tokenId) {
+    const scene = previewState.sceneData;
+    if (!scene || !tokenId) return null;
+    return (
+        getTokens(scene).find(
+            (token) => token && token.id === tokenId
+        ) || null
+    );
+}
+
+function getActorEntryForRawToken(rawToken) {
+    if (!rawToken || !rawToken.ref) return null;
+    const snapshot = actorSnapshotForCampaign(previewState.campaign);
+    if (!snapshot) return null;
+
+    const ref = rawToken.ref;
+    if (ref.type === "player") {
+        const entry = findPlayerEntry(snapshot, ref.id);
+        return entry
+            ? { kind: "player", entry, template: null }
+            : null;
+    }
+    if (ref.type === "instance") {
+        const entry = findInstanceEntry(snapshot, ref.id);
+        if (!entry) return null;
+        return {
+            kind: "instance",
+            entry,
+            template: findTemplateEntry(snapshot, entry.template),
+        };
+    }
+
+    return null;
+}
+
+function actorHpValues(entry) {
+    const hp =
+        entry && entry.hp && typeof entry.hp === "object"
+            ? entry.hp
+            : {};
+    const current = tokenNumber(hp.current, 0);
+    const max = Math.max(0, tokenNumber(hp.max, 0));
+    const percent =
+        max > 0
+            ? Math.max(0, Math.min(100, (current / max) * 100))
+            : 0;
+    return { current, max, percent };
+}
+
+async function toggleActorDead(ref, dead) {
+    try {
+        await setActorDead(ref, !dead);
+    } catch (error) {
+        window.alert(
+            `Не удалось изменить состояние: ${error.message}`
+        );
+    }
+}
+
+// Запуск диалога из карты. Если сцена уже на столе и эфир
+// в режиме карты/диалога — уходит сразу, иначе в предпросмотр.
+function startActorDialogue(ref, { live = false } = {}) {
+    if (!ref) return;
+
+    const info = getActorDialogueInfo(ref);
+    if (!info) {
+        window.alert("Не удалось получить данные диалога");
+        return;
+    }
+
+    const dialogue = {
+        npc: info.npc,
+        name: info.name,
+        image: info.image,
+        imageTalk: null,
+        color: info.color,
+        caption: "",
+        talking: false,
+    };
+
+    updatePreview(
+        { ...previewState, mode: "dialogue", dialogue },
+        { auto: false }
+    );
+
+    const canGoLive =
+        live &&
+        isPreviewSceneOnAir() &&
+        (programState.mode === "map" ||
+            programState.mode === "dialogue");
+
+    if (canGoLive) {
+        programState = {
+            ...programState,
+            mode: "dialogue",
+            dialogue: structuredClone(dialogue),
+        };
+        programTakenOver = true;
+        socket.sendState(programState);
+        updateProgramLabel();
+        updateBackToMapButton();
+    }
+}
+
+function buildTokenActions(rawToken, { beforeAction = null } = {}) {
+    const actions = uiEl("div", "token-actions-grid");
+    const ref = rawToken && rawToken.ref ? rawToken.ref : null;
+    const actorInfo = ref ? getActorEntryForRawToken(rawToken) : null;
+    const dead = Boolean(actorInfo && actorInfo.entry.dead);
+    const dialogueInfo = ref && actorInfo
+        ? getActorDialogueInfo(ref)
+        : null;
+
+    const add = (
+        label,
+        handler = null,
+        { disabled = false, title = "" } = {}
+    ) => {
+        const button = uiEl("button", "token-action-btn", label);
+        button.type = "button";
+        if (title) button.title = title;
+        button.disabled = Boolean(disabled);
+        if (!disabled && handler) {
+            button.addEventListener("click", () => {
+                if (typeof beforeAction === "function") {
+                    beforeAction();
+                }
+                try {
+                    handler();
+                } catch (error) {
+                    console.error("Действие с токеном:", error);
+                }
+            });
+        }
+        actions.appendChild(button);
+        return button;
+    };
+
+    if (ref) {
+        const missingTitle = "сущность не найдена";
+        add("Карточка", () => {
+            void openActorCard(ref);
+        }, {
+            disabled: !actorInfo,
+            title: actorInfo ? "Открыть карточку" : missingTitle,
+        });
+
+        add(dead ? "Жив" : "Умер", () => {
+            void toggleActorDead(ref, dead);
+        }, {
+            disabled: !actorInfo,
+            title: actorInfo
+                ? dead
+                    ? "Вернуть к жизни"
+                    : "Отметить мёртвым"
+                : missingTitle,
+        });
+
+        add("В диалог", () => {
+            startActorDialogue(ref, { live: true });
+        }, {
+            disabled: !dialogueInfo,
+            title: dialogueInfo
+                ? "Показать диалог с персонажем"
+                : missingTitle,
+        });
+    }
+
+    add(
+        rawToken.visible === false
+            ? "Показать игрокам"
+            : "Скрыть от игроков",
+        () => toggleTokenVisibility(rawToken.id)
+    );
+
+    add(
+        rawToken.showRange
+            ? "Скрыть радиус игрокам"
+            : "Показать радиус игрокам",
+        () => {
+            selectToken(rawToken.id);
+            toggleSelectedTokenRange();
+        },
+        {
+            title: dead
+                ? "У мёртвого токена радиус не рисуется"
+                : "Радиус хода выбранного токена",
+        }
+    );
+
+    add("Убрать с карты", () => deleteToken(rawToken.id));
+
+    if (ref) {
+        add("В бой", () => {
+            openBattleModalForToken(rawToken);
+        }, {
+            disabled: !actorInfo,
+            title: actorInfo ? "Открыть окно боя" : missingTitle,
+        });
+        add("Атаковать", () => {
+            beginAttackTargeting(rawToken);
+        }, {
+            disabled: !actorInfo,
+            title: actorInfo
+                ? "Выбрать цель на карте (Esc — отмена)"
+                : missingTitle,
+        });
+    }
+
+    return actions;
+}
+
+function buildSelectedTokenHpBlock(actorInfo, ref) {
+    const block = uiEl("div", "selected-token-hp");
+    const hp = actorHpValues(actorInfo.entry);
+
+    const top = uiEl("div", "selected-token-hp-top");
+    top.appendChild(uiEl("span", "selected-token-hp-label", "HP"));
+    top.appendChild(
+        uiEl(
+            "span",
+            "selected-token-hp-value",
+            `${hp.current} / ${hp.max}`
+        )
+    );
+    block.appendChild(top);
+
+    const bar = uiEl("div", "selected-token-hp-bar");
+    const fill = uiEl("div", "selected-token-hp-fill");
+    fill.style.width = `${hp.percent}%`;
+    bar.appendChild(fill);
+    block.appendChild(bar);
+
+    const buttons = uiEl("div", "selected-token-hp-buttons");
+    for (const delta of [-5, -1, 1, 5]) {
+        const button = uiEl(
+            "button",
+            "token-action-btn hp-delta-btn",
+            delta > 0 ? `+${delta}` : String(delta)
+        );
+        button.type = "button";
+        button.title = `Изменить HP на ${delta}`;
+        button.addEventListener("click", () => {
+            adjustActorHp(ref, delta);
+        });
+        buttons.appendChild(button);
+    }
+    block.appendChild(buttons);
+
+    return block;
+}
+
+function renderSelectedTokenPanel() {
+    if (!selectedTokenPanelEl) return;
+    selectedTokenPanelEl.replaceChildren();
+
+    const rawToken = getSelectedToken();
+    if (!rawToken) {
+        selectedTokenPanelEl.appendChild(
+            uiEl("div", "token-empty", "токен не выбран")
+        );
+        return;
+    }
+
+    const resolved = getResolvedPreviewToken(rawToken.id);
+    const lost = Boolean(resolved && resolved.lost);
+    const actorInfo = getActorEntryForRawToken(rawToken);
+    const dead = Boolean(actorInfo && actorInfo.entry.dead);
+
+    selectedTokenPanelEl.classList.toggle("dead", dead);
+    selectedTokenPanelEl.classList.toggle("lost", lost);
+
+    const head = uiEl("div", "selected-token-head");
+    head.appendChild(
+        uiEl(
+            "div",
+            "selected-token-name",
+            lost
+                ? "потерян"
+                : (resolved && resolved.name) ||
+                      rawToken.name ||
+                      "без имени"
+        )
+    );
+
+    const badge = uiEl(
+        "span",
+        "token-type-badge",
+        tokenTypeLabel(rawToken)
+    );
+    badge.classList.toggle(
+        "player",
+        rawToken.ref && rawToken.ref.type === "player"
+    );
+    badge.classList.toggle(
+        "npc",
+        rawToken.ref && rawToken.ref.type === "instance"
+    );
+    head.appendChild(badge);
+    selectedTokenPanelEl.appendChild(head);
+
+    if (resolved) {
+        selectedTokenPanelEl.appendChild(
+            uiEl(
+                "div",
+                "selected-token-meta",
+                `${Number(resolved.size) || 1} кл · ${
+                    Number(resolved.speed) || 0
+                } фт${dead ? " · мёртв" : ""}`
+            )
+        );
+    }
+
+    if (lost) {
+        selectedTokenPanelEl.appendChild(
+            uiEl(
+                "div",
+                "selected-token-note error",
+                "Ссылка на игрока или NPC не разрешается"
+            )
+        );
+    } else if (!rawToken.ref) {
+        selectedTokenPanelEl.appendChild(
+            uiEl(
+                "div",
+                "selected-token-note",
+                "свободный токен (без карточки)"
+            )
+        );
+    }
+
+    if (actorInfo) {
+        selectedTokenPanelEl.appendChild(
+            buildSelectedTokenHpBlock(actorInfo, {
+                type: rawToken.ref.type,
+                id: rawToken.ref.id,
+            })
+        );
+    }
+
+    selectedTokenPanelEl.appendChild(
+        buildTokenActions(rawToken)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Живое обновление resolved-токенов при изменении карточек
+// ---------------------------------------------------------------------------
+
+function resolvedTokenFieldsChanged(oldToken, nextToken) {
+    return (
+        oldToken.name !== nextToken.name ||
+        (oldToken.image || null) !== (nextToken.image || null) ||
+        Number(oldToken.size) !== Number(nextToken.size) ||
+        Number(oldToken.speed) !== Number(nextToken.speed) ||
+        Boolean(oldToken.dead) !== Boolean(nextToken.dead)
+    );
+}
+
+// Пересобирает токены текущего эфира из сырых ссылок. Меняются только
+// поля, которые берутся из карточки (имя, картинка, размер, скорость,
+// dead); позиция, видимость и showRange остаются эфирными.
+function syncProgramActorTokens(snapshot) {
+    if (!snapshot || !programStateLoaded) return;
+    if (programState.campaign !== snapshot.campaignId) return;
+    if (!programState.sceneData) return;
+
+    const existingTokens = getTokens(programState.sceneData);
+    const existingById = new Map(
+        existingTokens
+            .filter((token) => token && token.id)
+            .map((token) => [token.id, token])
+    );
+
+    const nextTokens = [];
+    const rawIds = new Set();
+    let changed = false;
+
+    for (const rawToken of programRawTokens) {
+        if (!rawToken || !rawToken.id) continue;
+        rawIds.add(rawToken.id);
+
+        const oldToken = existingById.get(rawToken.id) || null;
+        const hasRef =
+            rawToken.ref && typeof rawToken.ref === "object";
+
+        if (!hasRef) {
+            // Свободный токен в эфире не зависит от карточек
+            if (oldToken) nextTokens.push(oldToken);
+            continue;
+        }
+
+        const resolved = resolveActorToken(rawToken, snapshot, {
+            includeLost: false,
+        });
+
+        if (!resolved) {
+            if (oldToken) changed = true;
+            continue;
+        }
+
+        if (oldToken) {
+            const updated = {
+                ...oldToken,
+                name: resolved.name,
+                image: resolved.image,
+                size: resolved.size,
+                speed: resolved.speed,
+                dead: resolved.dead,
+            };
+            if (resolvedTokenFieldsChanged(oldToken, updated)) {
+                changed = true;
+            }
+            nextTokens.push(updated);
+        } else {
+            nextTokens.push({ ...resolved });
+            changed = true;
+        }
+    }
+
+    // Токены эфира, для которых не нашлось сырой записи, не трогаем
+    for (const oldToken of existingTokens) {
+        if (!rawIds.has(oldToken.id)) nextTokens.push(oldToken);
+    }
+
+    if (!changed) return;
+
+    const focusTokenId = programState.focusTokenId;
+    const focusStillExists =
+        focusTokenId &&
+        nextTokens.some((token) => token.id === focusTokenId);
+
+    programState = {
+        ...programState,
+        sceneData: {
+            ...programState.sceneData,
+            tokens: nextTokens,
+        },
+        focusTokenId: focusStillExists ? focusTokenId : null,
+    };
+    programTakenOver = true;
+    socket.sendState(programState);
+}
+
+function handleActorsChanged(snapshot) {
+    if (!snapshot) return;
+
+    closeTokenMenu();
+
+    if (
+        previewState.sceneData &&
+        snapshot.campaignId === previewState.campaign
+    ) {
+        syncEditor();
+        renderTokenList();
+        renderSelectedTokenPanel();
+        postPreviewToCue();
+    }
+
+    syncProgramActorTokens(snapshot);
+
+    // HP/AC/showHp/showAc/dead участников — общие для карты и боя
+    setBattleActors(snapshot);
+}
+
+// После перезагрузки мастера programState уже содержит resolved-токены,
+// а сырые ссылки лежат в файле сцены. Подтягиваем их, чтобы живые
+// изменения карточек могли обновлять эфир.
+let programRawLoadToken = 0;
+
+async function loadProgramRawTokensFromFile() {
+    const requestId = ++programRawLoadToken;
+    const campaignId = programState.campaign;
+    const sceneId = programState.scene;
+
+    if (!campaignId || !sceneId) {
+        programRawTokens = [];
+        return;
+    }
+
+    try {
+        const raw = await fetchJson(sceneUrl(campaignId, sceneId));
+        if (requestId !== programRawLoadToken) return;
+        if (
+            programState.campaign !== campaignId ||
+            programState.scene !== sceneId
+        ) {
+            return;
+        }
+        // Если сцена уже открыта в предпросмотре, сырые токены
+        // уже установлены — не затираем их ответом запроса.
+        if (programRawTokens.length > 0) return;
+        programRawTokens = structuredClone(
+            raw && Array.isArray(raw.tokens) ? raw.tokens : []
+        );
+    } catch (error) {
+        console.error(
+            "Не удалось загрузить сырые токены эфирной сцены:",
+            error
+        );
+    }
+}
+
+function closeTokenMenu() {
+    if (!tokenMenuEl) return;
+    tokenMenuEl.hidden = true;
+    tokenMenuEl.replaceChildren();
+}
+
+function openTokenMenu(rawToken, clientX, clientY) {
+    if (!tokenMenuEl || !rawToken) return;
+
+    closeTokenMenu();
+    tokenMenuEl.replaceChildren();
+
+    const resolved = getResolvedPreviewToken(rawToken.id);
+    const lost = Boolean(resolved && resolved.lost);
+
+    const head = uiEl("div", "token-menu-head");
+    head.appendChild(
+        uiEl(
+            "div",
+            "token-menu-title",
+            lost
+                ? "потерян"
+                : (resolved && resolved.name) ||
+                      rawToken.name ||
+                      "токен"
+        )
+    );
+    const badge = uiEl(
+        "span",
+        "token-type-badge",
+        tokenTypeLabel(rawToken)
+    );
+    badge.classList.toggle(
+        "player",
+        rawToken.ref && rawToken.ref.type === "player"
+    );
+    badge.classList.toggle(
+        "npc",
+        rawToken.ref && rawToken.ref.type === "instance"
+    );
+    head.appendChild(badge);
+    tokenMenuEl.appendChild(head);
+
+    tokenMenuEl.appendChild(
+        buildTokenActions(rawToken, {
+            beforeAction: closeTokenMenu,
+        })
+    );
+
+    tokenMenuEl.hidden = false;
+    tokenMenuEl.style.left = "0px";
+    tokenMenuEl.style.top = "0px";
+
+    const rect = tokenMenuEl.getBoundingClientRect();
+    const margin = 8;
+    let left = clientX;
+    let top = clientY;
+
+    if (left + rect.width > window.innerWidth - margin) {
+        left = window.innerWidth - rect.width - margin;
+    }
+    if (top + rect.height > window.innerHeight - margin) {
+        top = window.innerHeight - rect.height - margin;
+    }
+    left = Math.max(margin, left);
+    top = Math.max(margin, top);
+
+    tokenMenuEl.style.left = `${Math.round(left)}px`;
+    tokenMenuEl.style.top = `${Math.round(top)}px`;
+}
+
+function onEditorContextMenu(event) {
+    if (mapTool !== "tokens" || !previewState.sceneData) return;
+
+    const point = pointerPoint(event);
+    const resolvedToken = findTokenAt(point);
+    if (!resolvedToken) return;
+
+    const rawToken = getRawTokenById(resolvedToken.id);
+    if (!rawToken || !rawToken.ref) return;
+
+    event.preventDefault();
+    activateMapPreview();
+    selectToken(rawToken.id);
+    openTokenMenu(rawToken, event.clientX, event.clientY);
+}
+
+function actorPayloadFromDrag(event) {
+    if (!event.dataTransfer) return null;
+
+    const text =
+        event.dataTransfer.getData("application/x-vtt-actor") ||
+        event.dataTransfer.getData("text/plain");
+    if (!text) return null;
+
+    try {
+        const payload = JSON.parse(text);
+        if (!payload || typeof payload !== "object") return null;
+        if (
+            !["player", "instance", "template"].includes(payload.type) ||
+            typeof payload.id !== "string" ||
+            !payload.id
+        ) {
+            return null;
+        }
+        return payload;
+    } catch {
+        return null;
+    }
+}
+
+function onEditorDragOver(event) {
+    if (!previewState.sceneData) return;
+
+    const types = Array.from(
+        (event.dataTransfer && event.dataTransfer.types) || []
+    );
+    if (
+        !types.includes("application/x-vtt-actor") &&
+        !types.includes("text/plain")
+    ) {
+        return;
+    }
+
+    event.preventDefault();
+    if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = "copy";
+    }
+}
+
+function onEditorDrop(event) {
+    if (!previewState.sceneData) return;
+
+    const payload = actorPayloadFromDrag(event);
+    if (!payload) return;
+
+    event.preventDefault();
+    const position = getTokenDropPosition(event);
+    void addActorTokenToMap(payload, { position });
 }
 
 function syncEditorForm() {
@@ -3190,6 +3549,7 @@ function syncEditorForm() {
     syncDrawControls();
     renderFileSelects();
     renderTokenList();
+    renderSelectedTokenPanel();
     renderSceneMusicSelect();
     syncEditorEnabled();
 }
@@ -3236,6 +3596,11 @@ function updateRangeFocus(tokenId) {
             );
             nextToken.showRange = showRange;
         }
+
+        const rawToken = programRawTokens.find(
+            (token) => token && token.id === nextFocus
+        );
+        if (rawToken) rawToken.showRange = showRange;
     }
 
     const programFocus = programState.focusTokenId || null;
@@ -3258,8 +3623,10 @@ function selectToken(tokenId) {
         );
     }
     renderTokenList();
+    renderSelectedTokenPanel();
     syncFogControls();
     updateRangeFocus(tokenId);
+    closeTokenMenu();
 }
 
 function makeTokenId(tokens) {
@@ -3275,6 +3642,13 @@ function activateMapPreview() {
     if (previewState.mode !== "map") {
         setPreviewMode("map");
     }
+}
+
+// Показать редактор карты, не отправляя переключение режима на стол.
+// Используется кнопками «на карту» из колоды/карточки.
+function showMapPreviewForEditing() {
+    if (previewState.mode === "map") return;
+    updatePreview({ ...previewState, mode: "map" }, { auto: false });
 }
 
 function applyGridField(field, rawValue, { syncInputs = false } = {}) {
@@ -3377,6 +3751,8 @@ function setMapTool(tool) {
         return;
     }
     if (mapTool === tool) return;
+
+    cancelAttackTargeting();
 
     // Незавершённые штрихи фиксируем перед сменой инструмента
     if (dragState && dragState.type === "fog") {
@@ -5102,13 +5478,316 @@ function toggleTokenVisibility(tokenId) {
     if (!token) return;
 
     token.visible = token.visible === false;
+    commitSceneData(nextScene, {
+        liveEdit: {
+            type: "token-visible",
+            tokenId,
+            visible: token.visible !== false,
+        },
+        refreshTokens: true,
+    });
+}
+
+function tokenActorRefEquals(refA, refB) {
+    return Boolean(
+        refA &&
+            refB &&
+            refA.type === refB.type &&
+            refA.id === refB.id
+    );
+}
+
+function actorTokenSize(ref) {
+    const snapshot = actorSnapshotForCampaign(previewState.campaign);
+    if (!snapshot || !ref) return 1;
+
+    if (ref.type === "player") {
+        const entry = findPlayerEntry(snapshot, ref.id);
+        return entry
+            ? Math.max(0.25, tokenNumber(entry.size, 1))
+            : 1;
+    }
+    if (ref.type === "instance") {
+        const entry = findInstanceEntry(snapshot, ref.id);
+        return entry
+            ? Math.max(0.25, tokenNumber(entry.size, 1))
+            : 1;
+    }
+    return 1;
+}
+
+function tokenRectsOverlap(a, b) {
+    const margin = 0.01;
+    return (
+        a.x < b.x + b.w - margin &&
+        a.x + a.w > b.x + margin &&
+        a.y < b.y + b.h - margin &&
+        a.y + a.h > b.y + margin
+    );
+}
+
+// Ближайшая к центру камеры игроков клетка, где токен размера size
+// не пересекается с уже стоящими токенами.
+function findNearestFreeTokenPosition(size) {
+    const scene = previewState.sceneData;
+    if (!scene) return { x: 0.5, y: 0.5 };
+
+    if (!masterView) fitMasterView();
+
+    const grid = getGrid(scene);
+    const camera = cameraFromScene(scene, currentMapImage);
+    const centerCell = mapToCell(
+        camera.x + camera.w / 2,
+        camera.y + camera.h / 2,
+        grid
+    );
+    const baseX = Math.floor(centerCell.x);
+    const baseY = Math.floor(centerCell.y);
+
+    const imageWidth = currentMapImage
+        ? currentMapImage.naturalWidth || currentMapImage.width
+        : 0;
+    const imageHeight = currentMapImage
+        ? currentMapImage.naturalHeight || currentMapImage.height
+        : 0;
+    const bounds = getGridCellCount(imageWidth, imageHeight, grid);
+
+    const existingRects = getTokens(getResolvedPreviewScene()).map(
+        (token) => tokenMapRect(token, grid)
+    );
+
+    const isFree = (cellX, cellY) => {
+        if (
+            bounds.width > 0 &&
+            (cellX < 0 ||
+                cellY < 0 ||
+                cellX >= bounds.width ||
+                cellY >= bounds.height)
+        ) {
+            return false;
+        }
+
+        const position = snapToCellCenter(cellX, cellY);
+        const candidateRect = tokenMapRect(
+            { x: position.x, y: position.y, size },
+            grid
+        );
+        return !existingRects.some((rect) =>
+            tokenRectsOverlap(candidateRect, rect)
+        );
+    };
+
+    const maxRadius = 60;
+    for (let radius = 0; radius <= maxRadius; radius += 1) {
+        for (let dy = -radius; dy <= radius; dy += 1) {
+            for (let dx = -radius; dx <= radius; dx += 1) {
+                if (Math.max(Math.abs(dx), Math.abs(dy)) !== radius) {
+                    continue;
+                }
+                const cellX = baseX + dx;
+                const cellY = baseY + dy;
+                if (isFree(cellX, cellY)) {
+                    return snapToCellCenter(cellX, cellY);
+                }
+            }
+        }
+    }
+
+    return snapToCellCenter(baseX, baseY);
+}
+
+function centerMasterViewOnToken(token) {
+    if (!masterView || !previewState.sceneData || !token) return;
+
+    const grid = getGrid(previewState.sceneData);
+    const x =
+        grid.offsetX + tokenNumber(token.x, 0) * grid.size;
+    const y =
+        grid.offsetY + tokenNumber(token.y, 0) * grid.size;
+
+    masterView = {
+        ...masterView,
+        x: x - masterView.w / 2,
+        y: y - masterView.h / 2,
+    };
+
+    if (mapView) mapView.setViewport(masterView);
+}
+
+// Добавляет сырой токен в предпросмотр. Если сцена уже в эфире,
+// добавление — явное исключение — сразу уходит и в programState.
+// Возвращает созданный сырой токен.
+function addRawTokenToPreview(rawToken) {
+    const scene = previewState.sceneData;
+    if (!scene || !rawToken) return null;
+
+    const nextScene = structuredClone(scene);
+    nextScene.tokens = Array.isArray(nextScene.tokens)
+        ? nextScene.tokens
+        : [];
+    nextScene.tokens.push(structuredClone(rawToken));
+
+    selectedTokenId = rawToken.id;
     commitSceneData(nextScene, { refreshTokens: true });
+
+    if (isPreviewSceneOnAir() && programState.sceneData) {
+        programRawTokens = programRawTokens.filter(
+            (token) => token && token.id !== rawToken.id
+        );
+        programRawTokens.push(structuredClone(rawToken));
+
+        const snapshot = actorSnapshotForCampaign(
+            programState.campaign
+        );
+        const resolved = resolveActorToken(rawToken, snapshot, {
+            includeLost: false,
+        });
+
+        if (resolved) {
+            const nextProgramScene = structuredClone(
+                programState.sceneData
+            );
+            nextProgramScene.tokens = getTokens(nextProgramScene).filter(
+                (token) => token && token.id !== resolved.id
+            );
+            nextProgramScene.tokens.push(resolved);
+
+            programState = {
+                ...programState,
+                sceneData: nextProgramScene,
+            };
+            programTakenOver = true;
+            socket.sendState(programState);
+        }
+    }
+
+    updateRangeFocus(rawToken.id);
+    return rawToken;
+}
+
+function getTokenDropPosition(event) {
+    if (!previewState.sceneData) return null;
+    if (!masterView) fitMasterView();
+
+    const point = pointerPoint(event);
+    const size = getEditorSize();
+    const mapPoint = screenToMap(
+        point.x,
+        point.y,
+        masterView,
+        size.width,
+        size.height
+    );
+    const grid = getGrid(previewState.sceneData);
+    const cell = mapToCell(mapPoint.x, mapPoint.y, grid);
+
+    // Shift — свободная позиция под курсором, иначе центр клетки
+    return event.shiftKey
+        ? { x: cell.x, y: cell.y }
+        : snapToCellCenter(cell.x, cell.y);
+}
+
+function findDuplicateActorToken(ref) {
+    if (!ref || !previewState.sceneData) return null;
+    return (
+        getTokens(previewState.sceneData).find(
+            (token) =>
+                token &&
+                token.ref &&
+                tokenActorRefEquals(token.ref, ref)
+        ) || null
+    );
+}
+
+async function addActorTokenToMap(
+    payload,
+    { position = null } = {}
+) {
+    if (!payload) return;
+    if (!previewState.sceneData) {
+        window.alert("Сначала откройте сцену");
+        return;
+    }
+
+    const campaignId = previewState.campaign;
+    const sceneId = previewState.scene;
+
+    showMapPreviewForEditing();
+    if (!previewState.sceneData) return;
+
+    let ref = null;
+
+    if (payload.type === "template") {
+        let created = null;
+        try {
+            created = await createInstanceForTemplate({
+                type: "template",
+                id: payload.id,
+                source: payload.source,
+            });
+        } catch (error) {
+            window.alert(
+                `Не удалось создать экземпляр: ${error.message}`
+            );
+            return;
+        }
+
+        // Пока создавался экземпляр, могли сменить кампанию или сцену
+        if (
+            previewState.campaign !== campaignId ||
+            previewState.scene !== sceneId ||
+            !previewState.sceneData
+        ) {
+            return;
+        }
+
+        ref = { type: "instance", id: created.id };
+    } else if (
+        payload.type === "player" ||
+        payload.type === "instance"
+    ) {
+        ref = { type: payload.type, id: payload.id };
+    } else {
+        return;
+    }
+
+    const existing = findDuplicateActorToken(ref);
+    if (existing) {
+        selectToken(existing.id);
+        centerMasterViewOnToken(existing);
+        if (mapView) mapView.flashToken(existing.id, 1000);
+        return;
+    }
+
+    const size = actorTokenSize(ref);
+    const tokenPosition =
+        position || findNearestFreeTokenPosition(size);
+
+    const rawToken = {
+        id: makeTokenId(getTokens(previewState.sceneData)),
+        ref: { type: ref.type, id: ref.id },
+        x: tokenPosition.x,
+        y: tokenPosition.y,
+        visible: true,
+        showRange: false,
+    };
+
+    addRawTokenToPreview(rawToken);
+}
+
+function addActorTokenFromUI(ref) {
+    void addActorTokenToMap(ref, { position: null });
+}
+
+function startActorDialogueFromUI(ref) {
+    startActorDialogue(ref, { live: false });
 }
 
 function deleteToken(tokenId) {
     const scene = previewState.sceneData;
     if (!scene) return;
 
+    cancelAttackTargeting();
     activateMapPreview();
 
     const nextScene = structuredClone(scene);
@@ -5118,8 +5797,6 @@ function deleteToken(tokenId) {
 
     if (selectedTokenId === tokenId) {
         selectedTokenId = null;
-        // Удаление вступит в силу только после «На стол»:
-        // эфирный фокус не трогаем, но в предпросмотре его сбрасываем.
         if (previewState.focusTokenId) {
             previewState = { ...previewState, focusTokenId: null };
             postPreviewToCue();
@@ -5127,6 +5804,29 @@ function deleteToken(tokenId) {
     }
 
     commitSceneData(nextScene, { refreshTokens: true });
+
+    // Удаление токена в сцене, которая уже в эфире, уходит сразу.
+    if (!isPreviewSceneOnAir() || !programState.sceneData) return;
+
+    programRawTokens = programRawTokens.filter(
+        (token) => token && token.id !== tokenId
+    );
+
+    const nextProgramScene = structuredClone(programState.sceneData);
+    nextProgramScene.tokens = getTokens(nextProgramScene).filter(
+        (token) => token && token.id !== tokenId
+    );
+
+    programState = {
+        ...programState,
+        sceneData: nextProgramScene,
+        focusTokenId:
+            programState.focusTokenId === tokenId
+                ? null
+                : programState.focusTokenId,
+    };
+    programTakenOver = true;
+    socket.sendState(programState);
 }
 
 function addToken() {
@@ -5171,13 +5871,8 @@ function addToken() {
     const sizeCells = Number(tokenSizeInput.value);
     const speed = Number(tokenSpeedInput.value);
 
-    const nextScene = structuredClone(scene);
-    nextScene.tokens = Array.isArray(nextScene.tokens)
-        ? nextScene.tokens
-        : [];
-
     const token = {
-        id: makeTokenId(nextScene.tokens),
+        id: makeTokenId(getTokens(scene)),
         name,
         image: imagePath,
         x: position.x,
@@ -5186,11 +5881,8 @@ function addToken() {
         speed: Number.isFinite(speed) && speed >= 0 ? speed : 30,
         visible: true,
     };
-    nextScene.tokens.push(token);
 
-    selectedTokenId = token.id;
-    commitSceneData(nextScene, { refreshTokens: true });
-    updateRangeFocus(token.id);
+    addRawTokenToPreview(token);
 }
 
 async function onMapFileChange() {
@@ -5329,7 +6021,9 @@ function getTokenScreenRect(token) {
 function findTokenAt(point) {
     if (!previewState.sceneData || !masterView) return null;
 
-    const tokens = getTokens(previewState.sceneData);
+    // Размеры и позиции токенов-ссылок берутся из resolved-версии
+    const resolved = getResolvedPreviewScene();
+    const tokens = getTokens(resolved);
 
     for (let index = tokens.length - 1; index >= 0; index -= 1) {
         const token = tokens[index];
@@ -5405,6 +6099,36 @@ function updateEditorCursor(point) {
 
 function onEditorPointerDown(event) {
     if (event.button !== 0 || !previewState.sceneData) return;
+
+    // Режим «Атаковать»: клик по другому токену-ссылке выбирает цель
+    if (attackTargeting) {
+        event.preventDefault();
+        const resolvedTarget = findTokenAt(pointerPoint(event));
+        const source = attackTargeting;
+
+        if (resolvedTarget) {
+            const rawTarget = getRawTokenById(resolvedTarget.id);
+            if (
+                rawTarget &&
+                rawTarget.ref &&
+                rawTarget.id !== source.sourceTokenId
+            ) {
+                cancelAttackTargeting();
+                startBattleFromAttack(
+                    source.sourceRef,
+                    {
+                        type: rawTarget.ref.type,
+                        id: rawTarget.ref.id,
+                    }
+                );
+                return;
+            }
+        }
+
+        // Клик мимо цели отменяет прицеливание
+        cancelAttackTargeting();
+        return;
+    }
 
     activateMapPreview();
 
@@ -5522,6 +6246,11 @@ function onEditorPointerDown(event) {
 
 function onEditorPointerMove(event) {
     if (!previewState.sceneData) return;
+
+    if (attackTargeting) {
+        editorCanvas.style.cursor = "crosshair";
+        return;
+    }
 
     const point = pointerPoint(event);
 
@@ -5719,7 +6448,10 @@ function onEditorWheel(event) {
 function syncEditor() {
     if (!mapView) return;
 
-    mapView.setScene(previewState.sceneData, previewState.campaign);
+    mapView.setScene(
+        getResolvedPreviewScene(),
+        previewState.campaign
+    );
     mapView.setViewport(masterView);
     mapView.setSelectedTokenId(
         mapTool === "tokens" ? selectedTokenId : null
@@ -5766,6 +6498,29 @@ function setupEditorEvents() {
         }
     });
     editorCanvas.addEventListener("wheel", onEditorWheel, { passive: false });
+    editorCanvas.addEventListener("contextmenu", onEditorContextMenu);
+    editorCanvas.addEventListener("dragover", onEditorDragOver);
+    editorCanvas.addEventListener("drop", onEditorDrop);
+
+    // Клик мимо меню токена закрывает его
+    document.addEventListener("pointerdown", (event) => {
+        if (!tokenMenuEl || tokenMenuEl.hidden) return;
+        if (tokenMenuEl.contains(event.target)) return;
+        closeTokenMenu();
+    });
+
+    // Esc отменяет прицеливание и закрывает меню токена
+    // (карточка и модалка боя закрываются своими обработчиками)
+    window.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape") return;
+        if (attackTargeting) {
+            event.preventDefault();
+            cancelAttackTargeting();
+            return;
+        }
+        if (!tokenMenuEl || tokenMenuEl.hidden) return;
+        closeTokenMenu();
+    });
 
     mapFileSelect.addEventListener("change", () => {
         void onMapFileChange();
@@ -5846,29 +6601,10 @@ function setupEditorEvents() {
         });
     }
 
-    // Бои
-    newBattleBtn.addEventListener("click", () => {
-        void createBattleEncounter();
-    });
-    quickBattleBtn.addEventListener("click", () => {
-        void startQuickBattle();
-    });
-
-    battleSaveAsBtn.addEventListener("click", () => {
-        void saveQuickBattleAs();
-    });
-
-    battleAddOpenBtn.addEventListener("click", openBattleAddForm);
-    battleAddForm.addEventListener("submit", submitBattleAdd);
-    battleAddCancel.addEventListener("click", closeBattleAddForm);
-    battleAddSide.addEventListener("change", updateBattleAddSide);
-
-    enemiesHpToggle.addEventListener("click", () => {
-        toggleEnemiesField("showHp");
-    });
-    enemiesAcToggle.addEventListener("click", () => {
-        toggleEnemiesField("showAc");
-    });
+    // Бой: переключение стола в режим боя
+    if (toBattleBtn) {
+        toBattleBtn.addEventListener("click", enterBattleOnAir);
+    }
 
     // Музыка
     sceneMusicSelect.addEventListener("change", () => {
@@ -5877,14 +6613,6 @@ function setupEditorEvents() {
         const nextScene = structuredClone(previewState.sceneData);
         nextScene.music = sceneMusicSelect.value || null;
         commitSceneData(nextScene);
-    });
-
-    battleMusicSelect.addEventListener("change", () => {
-        if (!previewState.battle) return;
-
-        const nextBattle = structuredClone(previewState.battle);
-        nextBattle.music = battleMusicSelect.value || null;
-        updateBattlePreview(nextBattle);
     });
 
     musicRefreshBtn.addEventListener("click", () => {
@@ -6119,6 +6847,29 @@ window.addEventListener("keydown", (event) => {
 
     if (event.repeat) return;
 
+    // M — вернуться из эфирного диалога/боя на карту
+    if (
+        (String(event.key).toLowerCase() === "m" ||
+            event.code === "KeyM") &&
+        (programState.mode === "dialogue" ||
+            programState.mode === "battle")
+    ) {
+        event.preventDefault();
+        returnToMapLive();
+        return;
+    }
+
+    // B — вернуть стол в режим боя, если сессия активна
+    if (
+        (String(event.key).toLowerCase() === "b" ||
+            event.code === "KeyB") &&
+        isBattleActive()
+    ) {
+        event.preventDefault();
+        enterBattleOnAir();
+        return;
+    }
+
     // Enter — вывести предпросмотр на стол
     if (event.key === "Enter") {
         event.preventDefault();
@@ -6162,6 +6913,10 @@ for (const button of buttons) {
 }
 
 goLiveBtn.addEventListener("click", goLive);
+
+if (backToMapBtn) {
+    backToMapBtn.addEventListener("click", returnToMapLive);
+}
 
 autoLiveToggle.checked = autoLive;
 autoLiveToggle.addEventListener("change", () => {
@@ -6218,9 +6973,25 @@ async function init() {
 
 setupDeckTabs();
 setupEditorEvents();
+initBattle({
+    getSceneId: () => previewState.scene,
+    onBattleChanged: handleBattleChanged,
+    onParticipantsAdded: handleBattleParticipantsAdded,
+    onBattleEnded: handleBattleEnded,
+    onBattleMusicChanged: handleBattleMusicChanged,
+});
+initActorsDeck({
+    onActorsChanged: handleActorsChanged,
+    onAddActorToken: addActorTokenFromUI,
+    onStartDialogue: startActorDialogueFromUI,
+    onAddActorToBattle: (payload) => {
+        void addActorToBattle(payload);
+    },
+});
 fitMasterView(null);
 highlightActiveMode();
 renderPreviewUi();
+updateBattleIndicator();
 applyProgramMusicState();
 setConnectionStatus(false);
 init();
