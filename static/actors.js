@@ -1,6 +1,17 @@
 // Актёры мастера: игроки, экземпляры NPC, шаблоны NPC.
 // Модуль работает только с REST API актёров и не трогает состояние эфира.
 
+import {
+    getWikiClasses,
+    getWikiFeatures,
+    getWikiNote,
+    getWikiSpells,
+    levelTitle,
+    openWikiFolder,
+    renderWikiNote,
+    spellMetaText,
+} from "./wiki.js";
+
 const CARD_SAVE_DELAY_MS = 500;
 
 const state = {
@@ -1200,6 +1211,7 @@ function openCardShell({
     titleName,
     imageUrl,
     subtitle,
+    focusSpells = false,
 }) {
     const card = {
         type,
@@ -1210,6 +1222,11 @@ function openCardShell({
         saving: false,
         revision: 0,
         saveTimer: null,
+        focusSpells: Boolean(focusSpells),
+        wikiAnchor: null,
+        spellsSection: null,
+        featuresHost: null,
+        featuresSection: null,
     };
 
     state.card = card;
@@ -1260,6 +1277,16 @@ function openCardShell({
     }
 
     if (els.actorCard) els.actorCard.hidden = false;
+
+    if (card.focusSpells && card.spellsSection) {
+        window.setTimeout(() => {
+            if (state.card !== card || !card.spellsSection) return;
+            card.spellsSection.scrollIntoView({
+                block: "start",
+                behavior: "smooth",
+            });
+        }, 60);
+    }
 }
 
 function buildPlayerCardBody(card, data) {
@@ -1272,6 +1299,7 @@ function buildPlayerCardBody(card, data) {
     if (!data.abilities || typeof data.abilities !== "object") {
         data.abilities = {};
     }
+    normalizePlayerWikiData(data);
 
     const classRow = el("div", "actor-grid-2");
     classRow.appendChild(
@@ -1291,6 +1319,22 @@ function buildPlayerCardBody(card, data) {
     );
     classRow.appendChild(levelField);
     body.appendChild(classRow);
+
+    body.appendChild(buildWikiClassRow(card, data));
+
+    // Сюда вставляется блок «Заклинания»; при смене справочника
+    // он пересобирается без перерисовки всей карточки.
+    const wikiAnchor = el("div", "actor-wiki-sections");
+    card.wikiAnchor = wikiAnchor;
+    body.appendChild(wikiAnchor);
+
+    if (data.wikiClass) {
+        const spellsSection = buildSpellsSection(card, data, {
+            focusSpells: Boolean(card.focusSpells),
+        });
+        card.spellsSection = spellsSection;
+        wikiAnchor.appendChild(spellsSection);
+    }
 
     body.appendChild(buildHpSection(card, data, true));
 
@@ -1352,7 +1396,13 @@ function buildPlayerCardBody(card, data) {
         })
     );
 
-    body.appendChild(buildFeaturesSection(card, data));
+    const featuresHost = el("div", "actor-features-host");
+    card.featuresHost = featuresHost;
+    body.appendChild(featuresHost);
+
+    const featuresSection = buildFeaturesSection(card, data);
+    card.featuresSection = featuresSection;
+    featuresHost.appendChild(featuresSection);
 
     const actions = el("div", "actor-card-actions");
 
@@ -1392,6 +1442,960 @@ function buildPlayerCardBody(card, data) {
     });
     actions.appendChild(trashBtn);
     body.appendChild(actions);
+}
+
+// ---------------------------------------------------------------------------
+// Вики в карточке игрока
+// ---------------------------------------------------------------------------
+
+function normalizePlayerWikiData(data) {
+    if (
+        typeof data.wikiClass !== "string" ||
+        !data.wikiClass.trim()
+    ) {
+        data.wikiClass = null;
+    }
+
+    if (!data.spells || typeof data.spells !== "object") {
+        data.spells = {};
+    }
+
+    const spells = data.spells;
+    if (!Array.isArray(spells.known)) spells.known = [];
+    if (!Array.isArray(spells.prepared)) spells.prepared = [];
+    if (spells.maxLevel === undefined) spells.maxLevel = null;
+    if (spells.prepLimit === undefined) spells.prepLimit = null;
+
+    if (!Array.isArray(data.features)) data.features = [];
+}
+
+function buildWikiClassRow(card, data) {
+    const wrap = el("div", "actor-wiki-row");
+    const label = el("label", "actor-field");
+    label.appendChild(el("span", "", "справочник класса"));
+
+    const select = el("select", "actor-input");
+
+    const fillOptions = (classes) => {
+        const current = data.wikiClass;
+        select.replaceChildren();
+
+        const none = document.createElement("option");
+        none.value = "";
+        none.textContent = "— нет —";
+        select.appendChild(none);
+
+        let found = false;
+        for (const item of classes) {
+            if (!item || typeof item.id !== "string") continue;
+            const option = document.createElement("option");
+            option.value = item.id;
+            option.textContent = item.id;
+            select.appendChild(option);
+            if (item.id === current) found = true;
+        }
+
+        if (current && !found) {
+            const option = document.createElement("option");
+            option.value = current;
+            option.textContent = `${current} (нет в списке)`;
+            select.appendChild(option);
+        }
+
+        select.value = current || "";
+    };
+
+    fillOptions([]);
+    select.addEventListener("change", () => {
+        data.wikiClass = select.value || null;
+        markCardDirty();
+        refreshWikiSections(card);
+    });
+    label.appendChild(select);
+    wrap.appendChild(label);
+
+    const buttons = el("div", "actor-wiki-buttons");
+    const folderBtn = buttonEl("wiki в проводнике", "actor-small-btn");
+    folderBtn.title = "Открыть общую папку wiki/";
+    folderBtn.addEventListener("click", () => {
+        openWikiFolder().catch((error) => {
+            window.alert(
+                `Не удалось открыть папку wiki: ${error.message}`
+            );
+        });
+    });
+    buttons.appendChild(folderBtn);
+    wrap.appendChild(buttons);
+
+    const note = el("div", "actor-subline");
+    note.hidden = true;
+    wrap.appendChild(note);
+
+    getWikiClasses()
+        .then((classes) => {
+            if (state.card !== card || !select.isConnected) return;
+            fillOptions(Array.isArray(classes) ? classes : []);
+        })
+        .catch((error) => {
+            if (state.card !== card || !select.isConnected) return;
+            note.hidden = false;
+            note.textContent = `вики недоступна: ${error.message}`;
+        });
+
+    return wrap;
+}
+
+// Пересобирает зависящие от класса блоки без перерисовки всей карточки.
+function refreshWikiSections(card) {
+    const data = card.data;
+    if (!card.wikiAnchor || !card.wikiAnchor.isConnected) return;
+
+    card.wikiAnchor.replaceChildren();
+    card.spellsSection = null;
+
+    if (data.wikiClass) {
+        const section = buildSpellsSection(card, data, {
+            focusSpells: false,
+        });
+        card.spellsSection = section;
+        card.wikiAnchor.appendChild(section);
+    }
+
+    if (card.featuresHost && card.featuresHost.isConnected) {
+        const section = buildFeaturesSection(card, data);
+        card.featuresSection = section;
+        card.featuresHost.replaceChildren(section);
+    }
+}
+
+// Числовое поле, где пустое значение означает null.
+function nullableNumberField(labelText, value, onChange, options = {}) {
+    const label = el("label", "actor-field");
+    label.appendChild(el("span", "", labelText));
+
+    const input = el("input", "actor-input");
+    input.type = "number";
+    if (options.min !== undefined) input.min = String(options.min);
+    if (options.max !== undefined) input.max = String(options.max);
+    if (options.step !== undefined) input.step = String(options.step);
+    input.value =
+        value !== null &&
+        value !== undefined &&
+        Number.isFinite(Number(value))
+            ? String(value)
+            : "";
+
+    input.addEventListener("change", () => {
+        if (input.value.trim() === "") {
+            input.value = "";
+            onChange(null);
+            return;
+        }
+
+        const raw = Number(input.value);
+        if (!Number.isFinite(raw)) {
+            input.value = "";
+            onChange(null);
+            return;
+        }
+
+        let next = raw;
+        if (options.min !== undefined) {
+            next = Math.max(options.min, next);
+        }
+        if (options.max !== undefined) {
+            next = Math.min(options.max, next);
+        }
+        if (options.step === 1 || options.step === undefined) {
+            next = Math.round(next);
+        }
+        input.value = String(next);
+        onChange(next);
+    });
+
+    label.appendChild(input);
+    return label;
+}
+
+function basename(path) {
+    if (typeof path !== "string") return "";
+    const parts = path.replace(/\\/g, "/").split("/");
+    return parts[parts.length - 1] || path;
+}
+
+function findWikiEntry(list, path) {
+    if (!Array.isArray(list)) return null;
+    return (
+        list.find(
+            (entry) =>
+                entry && entry.path === path
+        ) || null
+    );
+}
+
+function buildSpellsSection(card, data, { focusSpells = false } = {}) {
+    const section = el("section", "actor-card-section spell-section");
+    const ui = {
+        spells: [],
+        loading: true,
+        error: null,
+        notes: new Map(),
+        prepared: new Set(
+            (Array.isArray(data.spells.prepared)
+                ? data.spells.prepared
+                : []
+            ).filter((id) => typeof id === "string")
+        ),
+        onlyPrepared: Boolean(focusSpells),
+        search: "",
+        hideCantrips: false,
+        generation: 0,
+    };
+
+    const head = el("div", "spell-section-head");
+    head.appendChild(el("div", "actor-section-title", "Заклинания"));
+    const counter = el("span", "spell-counter", "");
+    head.appendChild(counter);
+
+    const refreshBtn = buttonEl("обновить", "actor-small-btn");
+    refreshBtn.title = "Перечитать заклинания из вики";
+    head.appendChild(refreshBtn);
+    section.appendChild(head);
+
+    const fields = el("div", "spell-fields");
+    fields.appendChild(
+        nullableNumberField(
+            "макс. уровень ячеек",
+            data.spells.maxLevel,
+            (value) => {
+                data.spells.maxLevel = value;
+                markCardDirty();
+                renderList();
+            },
+            { min: 0, step: 1 }
+        )
+    );
+    fields.appendChild(
+        nullableNumberField(
+            "лимит подготовленных",
+            data.spells.prepLimit,
+            (value) => {
+                data.spells.prepLimit = value;
+                markCardDirty();
+                updateCounter();
+            },
+            { min: 0, step: 1 }
+        )
+    );
+    section.appendChild(fields);
+
+    const filters = el("div", "spell-filters");
+    const searchInput = el("input", "spell-search");
+    searchInput.type = "search";
+    searchInput.placeholder = "поиск по названию";
+    searchInput.addEventListener("input", () => {
+        ui.search = searchInput.value;
+        renderList();
+    });
+    filters.appendChild(searchInput);
+
+    const onlyLabel = el("label", "spell-filter-check");
+    const onlyBox = document.createElement("input");
+    onlyBox.type = "checkbox";
+    onlyBox.checked = ui.onlyPrepared;
+    onlyBox.addEventListener("change", () => {
+        ui.onlyPrepared = onlyBox.checked;
+        renderList();
+    });
+    onlyLabel.append(onlyBox, document.createTextNode("только подготовленные"));
+    filters.appendChild(onlyLabel);
+
+    const cantripBtn = buttonEl("скрыть заговоры", "actor-small-btn");
+    cantripBtn.addEventListener("click", () => {
+        ui.hideCantrips = !ui.hideCantrips;
+        cantripBtn.textContent = ui.hideCantrips
+            ? "показать заговоры"
+            : "скрыть заговоры";
+        renderList();
+    });
+    filters.appendChild(cantripBtn);
+    section.appendChild(filters);
+
+    const list = el("div", "actor-spells-list");
+    section.appendChild(list);
+
+    const updateCounter = () => {
+        const limit =
+            data.spells.prepLimit !== null &&
+            data.spells.prepLimit !== undefined &&
+            Number.isFinite(Number(data.spells.prepLimit))
+                ? Math.max(0, Math.round(Number(data.spells.prepLimit)))
+                : null;
+        const count = ui.prepared.size;
+        counter.textContent =
+            limit === null
+                ? `подготовлено ${count}`
+                : `подготовлено ${count} / ${limit}`;
+        counter.classList.toggle(
+            "over",
+            limit !== null && count > limit
+        );
+    };
+
+    const setPrepared = (spellId, prepared) => {
+        if (prepared) {
+            ui.prepared.add(spellId);
+        } else {
+            ui.prepared.delete(spellId);
+        }
+
+        const current = Array.isArray(data.spells.prepared)
+            ? data.spells.prepared
+            : [];
+        data.spells.prepared = prepared
+            ? current.includes(spellId)
+                ? current
+                : [...current, spellId]
+            : current.filter((id) => id !== spellId);
+
+        markCardDirty();
+        updateCounter();
+    };
+
+    const toggleNote = async (path, nameBtn, noteEl) => {
+        const show = noteEl.hidden;
+        if (!show) {
+            noteEl.hidden = true;
+            nameBtn.classList.remove("active");
+            return;
+        }
+
+        noteEl.hidden = false;
+        nameBtn.classList.add("active");
+
+        if (noteEl.dataset.loaded === "1") return;
+        noteEl.textContent = "загрузка…";
+
+        try {
+            let note = ui.notes.get(path);
+            if (!note) {
+                note = await getWikiNote(path);
+                ui.notes.set(path, note);
+            }
+            if (!noteEl.isConnected) return;
+            renderWikiNote(noteEl, note);
+            noteEl.dataset.loaded = "1";
+        } catch (error) {
+            if (!noteEl.isConnected) return;
+            noteEl.replaceChildren(
+                el(
+                    "div",
+                    "wiki-note-error",
+                    `Не удалось открыть: ${error.message}`
+                )
+            );
+        }
+    };
+
+    const makeRow = (spell) => {
+        const spellId = String(spell.id || "");
+        const row = el("div", "spell-row");
+        const headRow = el("div", "spell-row-head");
+
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        box.className = "spell-prepared";
+        box.checked = ui.prepared.has(spellId);
+        box.title = "Подготовлено";
+        box.addEventListener("change", () => {
+            setPrepared(spellId, box.checked);
+            if (ui.onlyPrepared) {
+                renderList();
+            }
+        });
+        headRow.appendChild(box);
+
+        const nameBtn = el(
+            "button",
+            "spell-name",
+            spell.name || spellId
+        );
+        nameBtn.type = "button";
+        nameBtn.title = "Показать текст заметки";
+        headRow.appendChild(nameBtn);
+
+        if (spell.concentration) {
+            const badge = el("span", "spell-badge", "К");
+            badge.title = "Концентрация";
+            headRow.appendChild(badge);
+        }
+        if (spell.ritual) {
+            const badge = el("span", "spell-badge", "Р");
+            badge.title = "Ритуал";
+            headRow.appendChild(badge);
+        }
+        if (spell.error) {
+            const errorBadge = el(
+                "span",
+                "wiki-row-error",
+                "ошибка формата"
+            );
+            errorBadge.title = spell.error;
+            headRow.appendChild(errorBadge);
+        }
+        row.appendChild(headRow);
+
+        const metaText = spellMetaText(spell);
+        row.appendChild(
+            el(
+                "div",
+                "spell-row-meta",
+                spell.error
+                    ? `${spell.error} · ${metaText}`
+                    : metaText
+            )
+        );
+
+        const noteEl = el("div", "spell-note-body");
+        noteEl.hidden = true;
+        row.appendChild(noteEl);
+        nameBtn.addEventListener("click", () => {
+            void toggleNote(spell.path, nameBtn, noteEl);
+        });
+
+        return row;
+    };
+
+    const makeMissingRow = (spellId) => {
+        const row = el("div", "spell-row missing");
+        const headRow = el("div", "spell-row-head");
+
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        box.className = "spell-prepared";
+        box.checked = true;
+        box.title = "Убрать из подготовленных";
+        box.addEventListener("change", () => {
+            setPrepared(spellId, false);
+            renderList();
+        });
+        headRow.appendChild(box);
+
+        headRow.appendChild(
+            el("span", "spell-name", spellId)
+        );
+
+        const removeBtn = buttonEl("убрать", "spell-remove-btn");
+        removeBtn.addEventListener("click", () => {
+            setPrepared(spellId, false);
+            renderList();
+        });
+        headRow.appendChild(removeBtn);
+        row.appendChild(headRow);
+        row.appendChild(
+            el("div", "spell-row-missing-note", "нет в вики")
+        );
+        return row;
+    };
+
+    const renderList = () => {
+        if (!list.isConnected) return;
+        list.replaceChildren();
+
+        if (ui.loading) {
+            list.appendChild(emptyText("загрузка заклинаний…"));
+            updateCounter();
+            return;
+        }
+
+        if (ui.error) {
+            list.appendChild(
+                el(
+                    "div",
+                    "wiki-note-error",
+                    `Не удалось загрузить заклинания: ${ui.error}`
+                )
+            );
+            updateCounter();
+            return;
+        }
+
+        const needle = ui.search
+            .trim()
+            .toLocaleLowerCase("ru");
+        const maxLevel =
+            data.spells.maxLevel !== null &&
+            data.spells.maxLevel !== undefined &&
+            Number.isFinite(Number(data.spells.maxLevel))
+                ? Math.max(
+                      0,
+                      Math.round(Number(data.spells.maxLevel))
+                  )
+                : null;
+
+        const byId = new Map();
+        for (const spell of ui.spells) {
+            if (!spell || spell.id === undefined) continue;
+            byId.set(String(spell.id), spell);
+        }
+
+        const visible = ui.spells.filter((spell) => {
+            if (!spell || spell.id === undefined) return false;
+            const spellId = String(spell.id);
+            const level = Number(spell.level) || 0;
+            if (ui.onlyPrepared && !ui.prepared.has(spellId)) {
+                return false;
+            }
+            if (ui.hideCantrips && level === 0) return false;
+            if (maxLevel !== null && level > maxLevel) return false;
+            if (needle) {
+                const name = String(
+                    spell.name || spell.id || ""
+                ).toLocaleLowerCase("ru");
+                if (!name.includes(needle)) return false;
+            }
+            return true;
+        });
+
+        const groups = new Map();
+        for (const spell of visible) {
+            const level = Number(spell.level) || 0;
+            if (!groups.has(level)) groups.set(level, []);
+            groups.get(level).push(spell);
+        }
+
+        const levels = [...groups.keys()].sort((a, b) => a - b);
+        for (const level of levels) {
+            const details = document.createElement("details");
+            details.className = "spell-group";
+            details.open = true;
+            const summary = document.createElement("summary");
+            summary.textContent = levelTitle(level);
+            details.appendChild(summary);
+            for (const spell of groups.get(level)) {
+                details.appendChild(makeRow(spell));
+            }
+            list.appendChild(details);
+        }
+
+        const missing = [...ui.prepared]
+            .filter((id) => !byId.has(id))
+            .filter((id) => {
+                if (!needle) return true;
+                return id
+                    .toLocaleLowerCase("ru")
+                    .includes(needle);
+            })
+            .sort((a, b) => a.localeCompare(b, "ru"));
+
+        if (missing.length > 0) {
+            const details = document.createElement("details");
+            details.className = "spell-group";
+            details.open = true;
+            const summary = document.createElement("summary");
+            summary.textContent = "Нет в вики";
+            details.appendChild(summary);
+            for (const id of missing) {
+                details.appendChild(makeMissingRow(id));
+            }
+            list.appendChild(details);
+        }
+
+        if (levels.length === 0 && missing.length === 0) {
+            list.appendChild(emptyText("заклинаний нет"));
+        }
+
+        updateCounter();
+    };
+
+    const loadSpells = async () => {
+        const classId = data.wikiClass;
+        if (!classId) return;
+
+        const generation = ui.generation + 1;
+        ui.generation = generation;
+        ui.loading = true;
+        ui.error = null;
+        renderList();
+
+        try {
+            const items = await getWikiSpells(classId);
+            if (
+                generation !== ui.generation ||
+                !section.isConnected ||
+                state.card !== card ||
+                data.wikiClass !== classId
+            ) {
+                return;
+            }
+            ui.spells = Array.isArray(items) ? items : [];
+            ui.loading = false;
+            renderList();
+        } catch (error) {
+            if (
+                generation !== ui.generation ||
+                !section.isConnected ||
+                state.card !== card
+            ) {
+                return;
+            }
+            ui.loading = false;
+            ui.error = error.message;
+            renderList();
+        }
+    };
+
+    refreshBtn.addEventListener("click", () => {
+        ui.notes.clear();
+        void loadSpells();
+    });
+
+    updateCounter();
+    void loadSpells();
+    return section;
+}
+
+function buildFeaturesSection(card, data) {
+    const section = el("section", "actor-card-section actor-features-section");
+    const ui = {
+        wikiFeatures: null,
+        loading: false,
+        error: null,
+        pickerOpen: false,
+        notes: new Map(),
+        generation: 0,
+    };
+
+    const head = el("div", "actor-hp-main");
+    head.appendChild(el("div", "actor-section-title", "Способности"));
+
+    const manualBtn = buttonEl("добавить вручную");
+    manualBtn.addEventListener("click", () => {
+        if (!Array.isArray(data.features)) data.features = [];
+        data.features.push({ name: "", description: "" });
+        markCardDirty();
+        renderFeatures();
+    });
+    head.appendChild(manualBtn);
+
+    if (data.wikiClass) {
+        const wikiBtn = buttonEl("из справочника");
+        wikiBtn.title = "Добавить способность из вики";
+        wikiBtn.addEventListener("click", () => {
+            ui.pickerOpen = !ui.pickerOpen;
+            if (
+                ui.pickerOpen &&
+                ui.wikiFeatures === null &&
+                !ui.loading
+            ) {
+                void loadWikiFeatures();
+            }
+            renderFeatures();
+        });
+        head.appendChild(wikiBtn);
+    }
+    section.appendChild(head);
+
+    const pickerHost = el("div", "feature-picker-host");
+    section.appendChild(pickerHost);
+
+    const list = el("div", "actor-list");
+    section.appendChild(list);
+
+    const toggleNote = async (path, nameBtn, noteEl) => {
+        const show = noteEl.hidden;
+        if (!show) {
+            noteEl.hidden = true;
+            nameBtn.classList.remove("active");
+            return;
+        }
+
+        noteEl.hidden = false;
+        nameBtn.classList.add("active");
+
+        if (noteEl.dataset.loaded === "1") return;
+        noteEl.textContent = "загрузка…";
+
+        try {
+            let note = ui.notes.get(path);
+            if (!note) {
+                note = await getWikiNote(path);
+                ui.notes.set(path, note);
+            }
+            if (!noteEl.isConnected) return;
+            renderWikiNote(noteEl, note);
+            noteEl.dataset.loaded = "1";
+        } catch (error) {
+            if (!noteEl.isConnected) return;
+            noteEl.replaceChildren(
+                el(
+                    "div",
+                    "wiki-note-error",
+                    `Не удалось открыть: ${error.message}`
+                )
+            );
+        }
+    };
+
+    const renderPicker = () => {
+        pickerHost.replaceChildren();
+        if (!ui.pickerOpen || !data.wikiClass) return;
+
+        if (ui.loading) {
+            pickerHost.appendChild(
+                el("div", "actor-subline", "загрузка справочника…")
+            );
+            return;
+        }
+
+        if (ui.error) {
+            pickerHost.appendChild(
+                el(
+                    "div",
+                    "wiki-note-error",
+                    `Не удалось загрузить способности: ${ui.error}`
+                )
+            );
+            return;
+        }
+
+        const all = Array.isArray(ui.wikiFeatures)
+            ? ui.wikiFeatures
+            : [];
+        const used = new Set(
+            (Array.isArray(data.features) ? data.features : [])
+                .filter(
+                    (feature) =>
+                        feature &&
+                        typeof feature.wiki === "string"
+                )
+                .map((feature) => feature.wiki)
+        );
+        const free = all.filter(
+            (entry) => entry && !used.has(entry.path)
+        );
+
+        if (free.length === 0) {
+            pickerHost.appendChild(
+                el(
+                    "div",
+                    "actor-subline",
+                    all.length === 0
+                        ? "способностей в вики нет"
+                        : "все способности из справочника уже добавлены"
+                )
+            );
+            return;
+        }
+
+        const box = el("div", "wiki-feature-picker");
+        const select = document.createElement("select");
+        for (const entry of free) {
+            const option = document.createElement("option");
+            option.value = entry.path;
+            option.textContent =
+                entry.level !== null && entry.level !== undefined
+                    ? `${entry.name} · ${entry.level} ур.`
+                    : entry.name;
+            select.appendChild(option);
+        }
+        box.appendChild(select);
+
+        const addBtn = buttonEl("добавить", "actor-small-btn");
+        addBtn.addEventListener("click", () => {
+            const entry = findWikiEntry(
+                ui.wikiFeatures,
+                select.value
+            );
+            if (!entry) return;
+            data.features.push({ wiki: entry.path });
+            markCardDirty();
+            ui.pickerOpen = false;
+            renderFeatures();
+        });
+        box.appendChild(addBtn);
+
+        const cancelBtn = buttonEl("отмена", "actor-small-btn");
+        cancelBtn.addEventListener("click", () => {
+            ui.pickerOpen = false;
+            renderFeatures();
+        });
+        box.appendChild(cancelBtn);
+
+        pickerHost.appendChild(box);
+    };
+
+    const renderManualFeature = (feature, index) => {
+        const row = el("div", "actor-feature");
+        const featureHead = el("div", "actor-feature-head");
+
+        const nameInput = el("input", "actor-input");
+        nameInput.type = "text";
+        nameInput.placeholder = "Название";
+        nameInput.value =
+            typeof feature.name === "string" ? feature.name : "";
+        nameInput.addEventListener("input", () => {
+            feature.name = nameInput.value;
+            markCardDirty();
+        });
+        featureHead.appendChild(nameInput);
+
+        const deleteBtn = buttonEl("×", "actor-small-btn danger");
+        deleteBtn.title = "Удалить способность";
+        deleteBtn.addEventListener("click", () => {
+            data.features.splice(index, 1);
+            markCardDirty();
+            renderFeatures();
+        });
+        featureHead.appendChild(deleteBtn);
+        row.appendChild(featureHead);
+
+        const description = el("textarea", "actor-textarea");
+        description.placeholder = "Описание";
+        description.rows = 2;
+        description.value =
+            typeof feature.description === "string"
+                ? feature.description
+                : "";
+        description.addEventListener("input", () => {
+            feature.description = description.value;
+            markCardDirty();
+        });
+        row.appendChild(description);
+        return row;
+    };
+
+    const renderWikiFeature = (feature, index) => {
+        const path = feature.wiki;
+        const entry = findWikiEntry(ui.wikiFeatures, path);
+        const waiting = ui.wikiFeatures === null && ui.loading;
+        const missing = !waiting && ui.wikiFeatures !== null && !entry;
+
+        const row = el(
+            "div",
+            `actor-feature actor-feature-wiki${missing ? " missing" : ""}`
+        );
+        const featureHead = el("div", "actor-feature-wiki-head");
+
+        const nameBtn = el(
+            "button",
+            "actor-feature-wiki-name",
+            entry ? entry.name : basename(path)
+        );
+        nameBtn.type = "button";
+        nameBtn.title = "Показать текст способности";
+        featureHead.appendChild(nameBtn);
+
+        const removeBtn = buttonEl("убрать", "actor-small-btn danger");
+        removeBtn.title = "Убрать ссылку (файл в вики останется)";
+        removeBtn.addEventListener("click", () => {
+            data.features.splice(index, 1);
+            markCardDirty();
+            renderFeatures();
+        });
+        featureHead.appendChild(removeBtn);
+        row.appendChild(featureHead);
+
+        let metaText = "";
+        if (waiting) {
+            metaText = "загрузка…";
+        } else if (missing) {
+            metaText = "нет в вики";
+        } else if (entry) {
+            metaText =
+                entry.level !== null && entry.level !== undefined
+                    ? `${entry.level} уровень`
+                    : "из справочника";
+        }
+        if (metaText) {
+            row.appendChild(
+                el("div", "actor-feature-wiki-meta", metaText)
+            );
+        }
+
+        const noteEl = el("div", "actor-feature-note");
+        noteEl.hidden = true;
+        row.appendChild(noteEl);
+
+        nameBtn.addEventListener("click", () => {
+            void toggleNote(path, nameBtn, noteEl);
+        });
+
+        return row;
+    };
+
+    const renderFeatures = () => {
+        list.replaceChildren();
+
+        if (!Array.isArray(data.features) || data.features.length === 0) {
+            list.appendChild(emptyText("способностей нет"));
+            renderPicker();
+            return;
+        }
+
+        data.features.forEach((feature, index) => {
+            if (!feature || typeof feature !== "object") {
+                data.features[index] = {
+                    name: "",
+                    description: "",
+                };
+                feature = data.features[index];
+            }
+
+            if (typeof feature.wiki === "string" && feature.wiki) {
+                list.appendChild(renderWikiFeature(feature, index));
+            } else {
+                list.appendChild(renderManualFeature(feature, index));
+            }
+        });
+
+        renderPicker();
+    };
+
+    const loadWikiFeatures = async () => {
+        const classId = data.wikiClass;
+        if (!classId) return;
+
+        const generation = ui.generation + 1;
+        ui.generation = generation;
+        ui.loading = true;
+        ui.error = null;
+        renderFeatures();
+
+        try {
+            const items = await getWikiFeatures(classId);
+            if (
+                generation !== ui.generation ||
+                !section.isConnected ||
+                state.card !== card ||
+                data.wikiClass !== classId
+            ) {
+                return;
+            }
+            ui.wikiFeatures = Array.isArray(items) ? items : [];
+            ui.loading = false;
+            renderFeatures();
+        } catch (error) {
+            if (
+                generation !== ui.generation ||
+                !section.isConnected ||
+                state.card !== card
+            ) {
+                return;
+            }
+            ui.wikiFeatures = [];
+            ui.loading = false;
+            ui.error = error.message;
+            renderFeatures();
+        }
+    };
+
+    if (data.wikiClass) {
+        void loadWikiFeatures();
+    }
+
+    renderFeatures();
+    return section;
 }
 
 function buildInstanceCardBody(card, data) {
@@ -1748,89 +2752,6 @@ function buildAbilitiesSection(card, data) {
     return section;
 }
 
-function buildFeaturesSection(card, data) {
-    const section = el("section", "actor-card-section");
-    const head = el("div", "actor-hp-main");
-    head.appendChild(
-        el("div", "actor-section-title", "Способности")
-    );
-    const addBtn = buttonEl("добавить способность");
-    addBtn.addEventListener("click", () => {
-        if (!Array.isArray(data.features)) data.features = [];
-        data.features.push({ name: "", description: "" });
-        markCardDirty();
-        rebuildFeatures(section, card, data);
-    });
-    head.appendChild(addBtn);
-    section.appendChild(head);
-
-    const list = el("div", "actor-list");
-    section.appendChild(list);
-    section._featuresList = list;
-
-    rebuildFeatures(section, card, data);
-    return section;
-}
-
-function rebuildFeatures(section, card, data) {
-    const list = section._featuresList;
-    if (!list) return;
-    list.replaceChildren();
-
-    if (!Array.isArray(data.features) || data.features.length === 0) {
-        list.appendChild(emptyText("способностей нет"));
-        return;
-    }
-
-    data.features.forEach((feature, index) => {
-        if (!feature || typeof feature !== "object") {
-            data.features[index] = {
-                name: "",
-                description: "",
-            };
-            feature = data.features[index];
-        }
-
-        const row = el("div", "actor-feature");
-        const head = el("div", "actor-feature-head");
-        const nameInput = el("input", "actor-input");
-        nameInput.type = "text";
-        nameInput.placeholder = "Название";
-        nameInput.value =
-            typeof feature.name === "string" ? feature.name : "";
-        nameInput.addEventListener("input", () => {
-            feature.name = nameInput.value;
-            markCardDirty();
-        });
-        head.appendChild(nameInput);
-
-        const deleteBtn = buttonEl("×", "actor-small-btn danger");
-        deleteBtn.title = "Удалить способность";
-        deleteBtn.addEventListener("click", () => {
-            data.features.splice(index, 1);
-            markCardDirty();
-            rebuildFeatures(section, card, data);
-        });
-        head.appendChild(deleteBtn);
-        row.appendChild(head);
-
-        const description = el("textarea", "actor-textarea");
-        description.placeholder = "Описание";
-        description.rows = 2;
-        description.value =
-            typeof feature.description === "string"
-                ? feature.description
-                : "";
-        description.addEventListener("input", () => {
-            feature.description = description.value;
-            markCardDirty();
-        });
-        row.appendChild(description);
-
-        list.appendChild(row);
-    });
-}
-
 async function loadInstanceStatblock(card, templateId, node) {
     if (!node) return;
     try {
@@ -1853,7 +2774,7 @@ async function loadInstanceStatblock(card, templateId, node) {
     }
 }
 
-async function openPlayerCard(entry) {
+async function openPlayerCard(entry, options = {}) {
     if (!state.campaignId || !entry) return;
     const campaignId = state.campaignId;
 
@@ -1873,6 +2794,7 @@ async function openPlayerCard(entry) {
         // При следующем сохранении карточки они запишутся в player.json.
         if (data.showHp === undefined) data.showHp = true;
         if (data.showAc === undefined) data.showAc = true;
+        normalizePlayerWikiData(data);
 
         closeActorCard(true);
         if (state.campaignId !== campaignId) return;
@@ -1893,6 +2815,7 @@ async function openPlayerCard(entry) {
             subtitle: [data.class, data.level ? `${data.level} ур.` : ""]
                 .filter(Boolean)
                 .join(" · "),
+            focusSpells: Boolean(options.focusSpells),
         });
     } catch (error) {
         setMessage(
@@ -2069,6 +2992,23 @@ export async function openActorCard(ref) {
             findCampaignTemplate(instance.template)
         );
     }
+}
+
+/** Открывает карточку игрока сразу на блоке заклинаний. */
+export async function openActorCardSpells(ref) {
+    if (!state.campaignId || !ref || ref.type !== "player") return;
+
+    let entry = findPlayerById(ref.id);
+    if (!entry) {
+        await refreshPlayers();
+        entry = findPlayerById(ref.id);
+    }
+    if (!entry || entry.error) {
+        window.alert("Игрок не найден или его файл повреждён");
+        return;
+    }
+
+    await openPlayerCard(entry, { focusSpells: true });
 }
 
 /** Переключает dead у игрока/экземпляра и обновляет кэш. */

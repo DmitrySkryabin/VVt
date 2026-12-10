@@ -12,10 +12,12 @@ import {
     getActorsSnapshot,
     getActorDialogueInfo,
     openActorCard,
+    openActorCardSpells,
     setActorDead,
     createInstanceForTemplate,
     adjustActorHp,
 } from "./actors.js";
+import { initWikiDeck } from "./wiki.js";
 import {
     initBattle,
     setBattleCampaign,
@@ -3064,6 +3066,17 @@ function buildTokenActions(rawToken, { beforeAction = null } = {}) {
                 ? "Показать диалог с персонажем"
                 : missingTitle,
         });
+
+        if (ref.type === "player") {
+            add("Заклинания", () => {
+                void openActorCardSpells(ref);
+            }, {
+                disabled: !actorInfo,
+                title: actorInfo
+                    ? "Открыть карточку игрока и его заклинания"
+                    : missingTitle,
+            });
+        }
     }
 
     add(
@@ -6973,6 +6986,7 @@ async function init() {
 
 setupDeckTabs();
 setupEditorEvents();
+initWikiDeck();
 initBattle({
     getSceneId: () => previewState.scene,
     onBattleChanged: handleBattleChanged,

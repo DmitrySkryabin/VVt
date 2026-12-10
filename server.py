@@ -24,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from actors import router as actors_router
+from wiki import router as wiki_router
 
 # На Windows при перенаправленном выводе кодировка может быть cp1251/cp1252.
 # Переключаем стандартные потоки на UTF-8, чтобы русский текст не ломал запуск.
@@ -86,6 +87,7 @@ LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="Пульт мастера")
 app.include_router(actors_router)
+app.include_router(wiki_router)
 
 # Единственное текущее состояние сцены (хранится в памяти, без БД).
 # Валидируется только mode, остальные поля сохраняются как есть.
@@ -286,7 +288,7 @@ def ensure_campaign_json(campaign_dir: Path) -> None:
 
 
 def ensure_player_visibility_defaults(campaign_dir: Path) -> None:
-    """Добавляет showHp/showAc старым player.json, не трогая прочее."""
+    """Дополняет старые player.json новыми полями, не трогая прочее."""
     players_dir = campaign_dir / "actors" / "players"
     if not players_dir.is_dir():
         return
@@ -311,6 +313,28 @@ def ensure_player_visibility_defaults(campaign_dir: Path) -> None:
         if "showAc" not in data:
             data["showAc"] = True
             changed = True
+        if "wikiClass" not in data:
+            data["wikiClass"] = None
+            changed = True
+
+        spells = data.get("spells")
+        if not isinstance(spells, dict):
+            spells = {}
+            data["spells"] = spells
+            changed = True
+        if not isinstance(spells.get("known"), list):
+            spells["known"] = []
+            changed = True
+        if not isinstance(spells.get("prepared"), list):
+            spells["prepared"] = []
+            changed = True
+        if "maxLevel" not in spells:
+            spells["maxLevel"] = None
+            changed = True
+        if "prepLimit" not in spells:
+            spells["prepLimit"] = None
+            changed = True
+
         if not changed:
             continue
 
